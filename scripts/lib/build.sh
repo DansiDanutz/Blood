@@ -376,6 +376,11 @@ run_test() {
     # a PE with effectful tests but never enter the GPU or FFmpeg code.
     win_delayload_env
   fi
+  # Metal test processes share one GPU with WindowServer. Running one per core has
+  # hung the GPU driver until macOS killed the login session, so cap them by default.
+  if [[ $OSTYPE == darwin* ]]; then
+    export BLOOD_JOBS="${BLOOD_JOBS:-2}"
+  fi
   # Flags pass straight through to `blood test`. With no file/name operands, every
   # `.blood` file under src/ and tools/ (excluding nested standalone workspaces)
   # holding a top-level `test "..."` block is discovered and run;

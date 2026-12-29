@@ -28,7 +28,7 @@ priv fn fake_blood_script() -> str {
     let s = "#!/usr/bin/env bash\n"
     s.push("set -euo pipefail\n")
     s.push("if [[ \"$${1:-}\" == \"--version\" ]]; then echo 'blood 0.0.23'; exit 0; fi\n")
-    s.push("if [[ \"$${1:-}\" == \"test\" ]]; then printf 'arg:%s\\n' \"$$@\"; exit 0; fi\n")
+    s.push("if [[ \"$${1:-}\" == \"test\" ]]; then printf 'jobs:%s\\n' \"$${BLOOD_JOBS:-unset}\"; printf 'arg:%s\\n' \"$$@\"; exit 0; fi\n")
     s.push("if [[ \"$${1:-}\" == \"build\" ]]; then\n")
     s.push("  entry=\"$$2\"; out=\"\"\n")
     s.push("  shift 2\n")
@@ -129,6 +129,14 @@ test "tools.wrapper_dir: target/qa and target/sheet directories never trigger ex
         assert filtered.stdout.contains("arg:--timeout\narg:30\n")
         assert filtered.stdout.contains("arg:src/alpha/a_tests.blood\n")
         assert !filtered.stdout.contains("src/beta/b_tests.blood")
+
+        // macOS caps parallel test processes; an explicit BLOOD_JOBS always wins.
+        let jobs_probe = "$root/scripts/bloodshot test src/alpha/a_tests.blood"
+        let blood_env = "BLOOD_BIN=$fake_blood BLOOD_STD_STORE=$root/.blood/std-store"
+        let capped = run_cmd("bash", ["-c", "unset BLOOD_JOBS; $blood_env OSTYPE=darwin bash $jobs_probe"])?
+        assert capped.stdout.contains("jobs:2\n")
+        let chosen = run_cmd("bash", ["-c", "BLOOD_JOBS=5 $blood_env OSTYPE=darwin bash $jobs_probe"])?
+        assert chosen.stdout.contains("jobs:5\n")
 
         // Missing value for a two-token flag fails instead of running unfiltered discovery.
         let missing = run_wrapper(root, fake_blood, ["test", "--only", "src/alpha/", "--slowest"])?
