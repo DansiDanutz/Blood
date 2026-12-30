@@ -1,0 +1,165 @@
+/// Builds a movie from a storyboard: scenes in order, with voice, titles and ducked music.
+namespace tools.autocut
+
+priv const CROSSFADE_SECONDS: f64 = 0.3
+
+/// Adds `path` to the media list once and returns its `srcN` number.
+priv fn media_index(mut media: Vec<str>, path: str) -> u64 {
+    if media.find_index({ m => m == path }) is .Some(i) { return i + 1 }
+    media.push(path.clone())
+    media.len()
+}
+
+/// Ops for one block of text, sized to fit `area` as x, y, width and height.
+priv fn text_ops(id: str, text: str, size: u64, area: [u64], at: u64, frames: u64, shadow: bool) -> Vec<str>
+    needs { std.sys.Process, std.sys.Env } fails { Refused } {
+    let source = "{\"type\":\"text\",\"text\":${std.json.encode(text)},\"size\":$size,\"weight\":\"bold\"}"
+    let least = std.num.max<u64>(size / 3, 12)
+    let v = project(["fit-text",
+        "{\"source\":$source,\"box\":[${area[0]},${area[1]},${area[2]},${area[3]}],\"min_size\":$least,\"max_lines\":3}"])?
+    let .Some(fitted) = v.get_view("source") else { fail refused("fit-text returned no source") }
+    let .Some(rect) = v.get_view("rect") else { fail refused("fit-text returned no rect") }
+    let fade = std.num.min<u64>(8, frames / 3)
+    let effects = if shadow {
+        ",\"effects\":[{\"type\":\"drop_shadow\",\"radius\":8,\"dx\":0,\"dy\":2,\"spread\":1,\"tint\":[0,0,0,0.8]}]"
+    } else { "" }
+    [
+        "{\"op\":\"generate\",\"id\":\"$id\",\"source\":${fitted.encode()}}",
+        clip_op(id, id, TITLE_TRACK, at, 0, frames, ",\"rect\":${rect.encode()},\"fade_in\":$fade,\"fade_out\":$fade$effects"),
+    ]
+}
+
+priv fn even(n: u64) -> u64 { n / 2 * 2 }
+
+/// The picture that a scene names: the key and its value.
+priv fn picture(s: std.json.Value, n: u64) -> (str, str) fails { Refused } {
+    let found: Vec<(str, str)> = []
+    for key in ["clip", "image", "card", "todo"] {
+        let value = string(s, key, "")
+        if value.len() > 0 { found.push((key.clone(), value)) }
+    }
+    if found.len() != 1 { fail refused("scene $n needs exactly one of clip, image, card or todo") }
+    found[0].clone()
+}
+
+priv fn known(v: std.json.Value, keys: Vec<str>, what: str) fails { Refused } {
+    let .Object { keys: found, .. } = v else { fail refused("$what must be an object") }
+    for i in 0..found.len() {
+        let k = found[i].clone()
+        if !keys.any({ x => x == k }) { fail refused("$what has an unknown key \"$k\"; use ${std.text.join(keys, ", ")}") }
+    }
+}
+
+priv fn run_story(args: [str]) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Refused } {
+    let o = parse_options(args, [])?
+    if o.inputs.len() != 1 { fail refused("story takes one storyboard file") }
+    let file = o.inputs[0].clone()
+    let text = std.sys.Fs.read_text(file) catch { _ => fail refused("cannot read $file") }
+    let story = std.json.Value.parse(text) catch { _ => fail refused("$file is not valid JSON") }
+    known(story, ["size", "rate", "music", "music_db", "duck_db", "background", "scenes"], "the storyboard")?
+    let c = canvas(option(o, "--rate") ?? string(story, "rate", "30"), option(o, "--size") ?? string(story, "size", "1920x1080"))?
+    let flavor = std.path.host_flavor()
+    let dir = match std.path.parent_view_in(flavor, file) { .Some(p) => p.to_owned(), .None => "." }
+    let back = string(story, "background", "#101216")
+    let .Some(scenes) = story.get_view("scenes") else { fail refused("the storyboard has no scenes") }
+    if scenes.len() == 0 { fail refused("the storyboard has no scenes") }
+
+    let media: Vec<str> = []
+    let ops: Vec<str> = []
+    let voices: Vec<Span> = []
+    let at: u64 = 0
+    let todo: u64 = 0
+    let short = std.num.min<u64>(c.width, c.height)
+    let margin = even(c.width / 12)
+    for i in 0..scenes.len() {
+        let n = i + 1
+        let .Some(s) = scenes.at_view(i) else { continue }
+        known(s, ["clip", "image", "card", "todo", "from", "seconds", "voice", "title", "mute"], "scene $n")?
+        let (kind, value) = picture(s, n)?
+        let voice = string(s, "voice", "")
+        let least = real(s, "seconds", if voice.len() > 0 { 0.0 } else { SCENE_SECONDS })
+        if !(least >= 0.0 && least <= 3600.0) { fail refused("scene $n: seconds must be from 0 to 3600") }
+        let frames = std.num.max<u64>(frame_of(least, c.rate), 1)
+        if voice.len() > 0 {
+            let path = std.path.join_in(flavor, dir, voice)
+            let info = probe([path.clone()])?
+            if !info[0].audio { fail refused("scene $n: $voice has no sound") }
+            let said = (info[0].seconds * c.rate.num.to_f64() / c.rate.den.to_f64() + 0.001).to_u64()
+            frames = std.num.max<u64>(frames, said + frame_of(VOICE_TAIL_SECONDS, c.rate))
+            ops.push(clip_op("voice$n", "src${media_index(mut media, path)}", VOICE_TRACK, at, 0, said, ",\"video\":false"))
+            voices.push(Span { start: at, end: at + said })
+        }
+        if kind == "clip" || kind == "image" {
+            let path = std.path.join_in(flavor, dir, value)
+            let info = probe([path.clone()])?
+            if !info[0].video || info[0].still != (kind == "image") { fail refused("scene $n: $value is not a${if kind == "image" { "n image" } else { " video" }}") }
+            let src = "src${media_index(mut media, path)}"
+            if kind == "image" {
+                // A slow push keeps a photograph alive.
+                let keys = "[{\"at\":0,\"value\":1},{\"at\":$frames,\"value\":1.06}]"
+                ops.push(clip_op("scene$n", src, 0, at, 0, frames, ",\"fit\":\"cover\",\"transform\":{\"scale_x\":$keys,\"scale_y\":$keys}"))
+            } else {
+                let first = frame_of(real(s, "from", 0.0), c.rate)
+                let length = (info[0].seconds * c.rate.num.to_f64() / c.rate.den.to_f64() + 0.001).to_u64()
+                if first + frames > length {
+                    fail refused("scene $n needs ${time_text(frames, c)} from ${time_text(first, c)}, but $value is ${time_text(length, c)} long")
+                }
+                let sound = voice.len() == 0 && !flag(s, "mute")
+                ops.push(clip_op("scene$n", src, 0, at, first, frames, ",\"fit\":\"cover\",\"audio\":$sound"))
+            }
+        } else {
+            let color = if kind == "todo" { "#3A3F4B" } else { back }
+            ops.push("{\"op\":\"generate\",\"id\":\"back$n\",\"source\":{\"type\":\"solid\",\"color\":${std.json.encode(color)}}}")
+            ops.push(clip_op("scene$n", "back$n", 0, at, 0, frames, ""))
+            let words = if kind == "todo" { todo = todo + 1; "TO SHOOT: $value" } else { value.clone() }
+            let area = [margin, even(c.height / 4), c.width - 2 * margin, even(c.height / 2)]
+            for op in text_ops("card$n", words, short / 8, area, at, frames, false)? { ops.push(op.clone()) }
+        }
+        let title = string(s, "title", "")
+        if title.len() > 0 {
+            if kind == "card" || kind == "todo" { fail refused("scene $n: a card already shows text; remove title") }
+            let area = [margin, even(c.height * 7 / 10), c.width - 2 * margin, even(c.height / 6)]
+            for op in text_ops("title$n", title, short / 14, area, at, frames, true)? { ops.push(op.clone()) }
+        }
+        at = at + frames
+    }
+
+    let music = string(story, "music", "")
+    let short_music = ""
+    if music.len() > 0 {
+        let path = std.path.join_in(flavor, dir, music)
+        let info = probe([path.clone()])?
+        if !info[0].audio { fail refused("$music has no sound") }
+        let length = (info[0].seconds * c.rate.num.to_f64() / c.rate.den.to_f64() + 0.001).to_u64()
+        let total = std.num.min<u64>(at, length)
+        if length < at { short_music = "; the music ends at ${time_text(length, c)}" }
+        let src = "src${media_index(mut media, path)}"
+        for op in music_ops(src, total, voices, real(story, "music_db", -14.0), real(story, "duck_db", 12.0), c.rate) { ops.push(op.clone()) }
+    }
+    build(o.out, o.replace, c, media, ops)?
+    let missing = if todo > 0 { "; $todo still to shoot" } else { "" }
+    "${o.out}: ${scenes.len()} scenes, ${time_text(at, c)}$missing$short_music\n"
+}
+
+/// Music under the whole movie, lower while a voice speaks. Neighboring pieces sit on two tracks
+/// and overlap, so the level glides.
+pub fn music_ops(src: str, total: u64, voices: [Span], db: f64, duck_db: f64, rate: Rate) -> Vec<str> {
+    let cross = std.num.max<u64>(frame_of(CROSSFADE_SECONDS, rate), 1)
+    let parts = ducked(total, voices, 4 * cross)
+    let end_fade = std.num.min<u64>(frame_of(1.5, rate), total / 4)
+    let out: Vec<str> = []
+    for i in 0..parts.len() {
+        let (span, low) = parts[i]
+        let last = i + 1 == parts.len()
+        // Each piece runs on into the next one for the length of the crossfade.
+        let end = if last { span.end } else { std.num.min<u64>(span.end + cross, total) }
+        let frames = end - span.start
+        let fade_in = if i == 0 { 0 } else { std.num.min<u64>(std.num.min<u64>(parts[i - 1].0.end + cross, total) - span.start, frames) }
+        let wanted = if last { end_fade } else { end - span.end }
+        let fade_out = std.num.min<u64>(wanted, frames - fade_in)
+        let gain = if low { db - duck_db } else { db }
+        out.push(clip_op("music${i + 1}", src, MUSIC_TRACK + i % 2, span.start, span.start, frames,
+            ",\"video\":false,\"gain_db\":$gain,\"fade_in\":$fade_in,\"fade_out\":$fade_out"))
+    }
+    out
+}
