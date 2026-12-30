@@ -14,6 +14,9 @@ pub struct Machine {
     priv button: bloodshot.MeshId
     priv needle: bloodshot.MeshId
     priv panel: bloodshot.MeshId
+    priv still: bloodshot.DisplayLine
+    priv alive: bloodshot.DisplayLine
+    priv credit: bloodshot.DisplayLine
 }
 
 priv fn glide(t: f32, from: f32, to: f32) -> f32 {
@@ -53,11 +56,11 @@ priv fn camera(shot: f32, t: f32) -> bloodshot.Camera3D {
         let u = glide(t, shot_s(CRANE_BEAT), 17.4)
         let hold = between(t, 16.6, shot_s(REST_BEAT))
         let tilt = (14.0 + 67.0 * u) * std.f32.PI / 180.0
-        let far = 15.0 * std.f32.exp(u * 0.98) - 1.8 * hold
+        let far = 15.0 * std.f32.exp(u * 0.98) - 1.0 * hold
         let swing = 0.55 * (1.0 - u)
         let flat = far * std.f32.cos(tilt)
         let eye = v(flat * std.f32.sin(swing), far * std.f32.sin(tilt), flat * std.f32.cos(swing))
-        return lens(eye, v(0.0, 0.6 * (1.0 - u), 0.55 * u), 40.0, far, 0.02, 0.0)
+        return lens(eye, v(0.0, 0.6 * (1.0 - u), -0.35 * u), 40.0, far, 0.02, 0.0)
     }
     // The title: low enough to see the letters stand, high enough to read them.
     let u = between(t, shot_s(REST_BEAT), shot_s(BEATS))
@@ -179,13 +182,6 @@ priv fn Machine.center(m: Machine) -> Piston {
     m.field[m.field.len() / 2]
 }
 
-/// One small line. A negative `x` centers it.
-priv fn caption(mut view: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage, key: str, text: str, x: f32, y: f32, alpha: f32) {
-    if alpha <= 0.004 { return }
-    let style = bloodshot.TypeStyle.new(15.0, MONO, ui.Color { a: alpha, ..ASH }).tracking(0.10)
-    stage.type_line(mut view, key, text, bloodshot.StyledTextSpec { x: if x < 0.0 { 480.0 - 0.5 * style.width(text) } else { x }, y, style })
-}
-
 impl bloodshot.Painter for Machine {
     fn draw(m: Machine, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut view: ui.View<bloodshot.PreviewMsg>) {
         view.stack("pulse", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut view =>
@@ -198,11 +194,12 @@ impl bloodshot.Painter for Machine {
             })
             // The line sits in the empty sky beside the moon.
             let hush = 1.0 - blend(t, 2.75, 3.15)
-            caption(mut view, mut stage, "still", "NOTHING IN THIS", 72.0, 150.0, blend(t, 0.5, 1.0) * hush)
-            caption(mut view, mut stage, "alive", "MACHINE IS ALIVE", 72.0, 174.0, blend(t, 0.9, 1.4) * hush)
+            m.still.draw(mut stage, bloodshot.DisplaySpot { x: 72.0, y: 150.0, align: 0.0, ink: ASH, alpha: blend(t, 0.5, 1.0) * hush })
+            m.alive.draw(mut stage, bloodshot.DisplaySpot { x: 72.0, y: 174.0, align: 0.0, ink: ASH, alpha: blend(t, 0.9, 1.4) * hush })
 
-            caption(mut view, mut stage, "credit", "EVERY FRAME AND EVERY SOUND WRITTEN IN BLOOD", -1.0, 496.0,
-                blend(t, 21.2, 21.8) * (1.0 - blend(t, 22.9, 23.5)))
+            m.credit.draw(mut stage, bloodshot.DisplaySpot {
+                x: 480.0, y: 496.0, align: 0.5, ink: ASH, alpha: blend(t, 21.2, 21.8) * (1.0 - blend(t, 22.9, 23.5))
+            })
             let dark = blend(t, 23.6, 23.95)
             if dark > 0.0 {
                 let _ = bloodshot.draw_panel(mut view, "out", ui.Rect.new(0.0, 0.0, 960.0, 540.0), bloodshot.PanelSpec { fill: ui.Color.srgb(0u8, 0u8, 0u8, dark) })
@@ -233,11 +230,15 @@ priv fn build_scene(path: str) -> bloodshot.Scene<Machine> needs { std.sys.Fs, b
     seq.seek(g.beat_ns(BEATS))
 
     let bank = bloodshot.Geometry3D {}
+    let small = bloodshot.DisplayFace { slot: MONO, size_pt: 15.0, tracking_em: 0.10 }
     let machine = Machine {
         field: pistons(), crown: beads()
         steel: bank.add(steel_mesh()), core: bank.add(core_mesh())
         ball: bank.add(bloodshot.Mesh3D.icosphere(1.0, 4u32)), button: bank.add(button_mesh()), needle: bank.add(needle_mesh())
         panel: bank.add(bloodshot.Mesh3D.panel())
+        still: bloodshot.DisplayLine.shape("NOTHING IN THIS", small)?
+        alive: bloodshot.DisplayLine.shape("MACHINE IS ALIVE", small)?
+        credit: bloodshot.DisplayLine.shape("EVERY FRAME AND EVERY SOUND WRITTEN IN BLOOD", small)?
     }
     bloodshot.write_wav_i16(path, soundtrack())?
     bloodshot.Scene<Machine> {
