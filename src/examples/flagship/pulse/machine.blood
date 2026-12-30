@@ -1,0 +1,265 @@
+/// The machine: about 4,300 hexagonal steel pistons with a light source hidden inside each one.
+/// Raising a piston uncovers its lit core, so the height of the wave is also its brightness.
+/// One scene unit is the pitch between two pistons.
+namespace bloodshot.pulse
+
+priv const RINGS: i32 = 37
+/// Half the heart's height in columns.
+priv const HEART: f32 = 11.6
+priv const STEM: f32 = 5.0
+priv const DROP_R: f32 = 0.34
+
+@derive(Copy)
+priv struct Piston {
+    x: f32
+    z: f32
+    /// Distance from the center.
+    r: f32
+    /// Distance in heart units: 1 lies on the outline.
+    q: f32
+    /// Resting misalignment, -1 to 1.
+    jitter: f32
+    /// Seeded value, 0 to 1.
+    seed: f32
+    /// Which letter of the title this piston belongs to; negative for none.
+    letter: f32
+}
+
+@derive(Copy)
+priv struct Bead {
+    vx: f32
+    vy: f32
+    vz: f32
+    size: f32
+}
+
+priv fn v(x: f32, y: f32, z: f32) -> bloodshot.V3 { bloodshot.v3(x, y, z) }
+
+/// Radius of the heart curve (a^2 + b^2 - 1)^3 = a^2 b^3 along one direction.
+priv fn heart_radius(a: f32, b: f32) -> f32 {
+    let lo: f32 = 0.2
+    let hi: f32 = 2.0
+    for _ in 0..24 {
+        let m = 0.5 * (lo + hi)
+        let x = a * m
+        let y = b * m
+        let k = x * x + y * y - 1.0
+        if k * k * k - x * x * y * y * y < 0.0 { lo = m } else { hi = m }
+    }
+    0.5 * (lo + hi)
+}
+
+priv fn pistons() -> Vec<Piston> {
+    let noise = bloodshot.Noise { seed: 75u32 }
+    let out: Vec<Piston> = []
+    for row in -RINGS..(RINGS + 1) {
+        for col in -RINGS..(RINGS + 1) {
+            let third = -row - col
+            if third > RINGS || third < -RINGS { continue }
+            let x = col.to_f32() + 0.5 * row.to_f32()
+            let z = row.to_f32() * 0.8660254
+            let r = std.f32.sqrt(x * x + z * z)
+            // Screen up in the overhead shot is -Z. The curve sits a little high, so lower it.
+            let a = x
+            let b = -z + 0.10 * HEART
+            let d = std.f32.sqrt(a * a + b * b)
+            let q = if d < 0.001 { 0.0 } else { d / (HEART * heart_radius(a / d, b / d)) }
+            out.push(Piston {
+                x, z, r, q
+                jitter: noise.signed(col, row, 1i32, 0i32)
+                seed: noise.hash2(col + 101i32, row + 211i32)
+                letter: letter_at(x, z)
+            })
+        }
+    }
+    out
+}
+
+/// The title as a map of columns: five block letters, 9 wide and 13 tall, laid across the field.
+priv fn letter_at(x: f32, z: f32) -> f32 {
+    let across = x + 26.5
+    let up = 6.5 - z
+    if across < 0.0 || across >= 53.0 || up < 0.0 || up > 13.0 { return -1.0 }
+    let i = std.f32.floor(across / 11.0)
+    let a = across - 11.0 * i
+    if a > 9.0 { return -1.0 }
+    let left = a < 3.0
+    let right = a > 6.0
+    let top = up > 10.4
+    let mid = up > 5.2 && up < 7.8
+    let foot = up < 2.6
+    let k = i.to_i32()
+    let on = if k == 0 { left || top || (up > 4.2 && (up < 6.8 || right)) }
+        else if k == 1 { left || right || foot }
+        else if k == 2 { left || foot }
+        else if k == 3 { top || mid || foot || (left && up > 6.5) || (right && up < 6.5) }
+        else { left || top || mid || foot }
+    if on { i } else { -1.0 }
+}
+
+priv fn beads() -> Vec<Bead> {
+    let noise = bloodshot.Noise { seed: 5u32 }
+    let out: Vec<Bead> = []
+    for i in 0u32..34u32 {
+        let turn = std.f32.TAU * (i.to_f32() / 34.0 + 0.05 * noise.hash1(i))
+        let speed = 0.75 + 1.5 * noise.hash1(i + 40u32)
+        out.push(Bead {
+            vx: std.f32.cos(turn) * speed
+            vz: std.f32.sin(turn) * speed
+            vy: 2.0 + 2.5 * noise.hash1(i + 80u32)
+            size: 0.020 + 0.045 * noise.hash1(i + 120u32) * noise.hash1(i + 160u32)
+        })
+    }
+    out
+}
+
+/// A hexagonal cap with a round bore, a button seated inside it and a clear gap between them.
+priv fn steel_mesh() -> bloodshot.Mesh3D {
+    let rim: Vec<bloodshot.Point2> = []
+    for i in 0..6 {
+        let a = std.f32.TAU * (i.to_f32() + 0.5) / 6.0
+        rim.push(bloodshot.pt2(0.538 * std.f32.cos(a), 0.538 * std.f32.sin(a)))
+    }
+    let bore: Vec<bloodshot.Point2> = []
+    for i in 0..40 {
+        let a = std.f32.TAU * i.to_f32() / 40.0
+        bore.push(bloodshot.pt2(0.315 * std.f32.cos(a), 0.315 * std.f32.sin(a)))
+    }
+    let cap = bloodshot.Mesh3D.extrude_polygon(rim, [bore], bloodshot.ExtrudeOptions {
+        depth: 0.26, bevel: 0.024, bevel_segments: 3u32, hole_bevel: .Some(0.012), centered: false
+    })
+    let m = bloodshot.Mesh3D {}
+    // The extrusion runs along +Z. Turn it so its front face is the top of the cap at Y = 0.
+    m.push_mesh(cap, bloodshot.Transform3D.at(v(0.0, -0.26, 0.0)).pitch(-std.f32.PI * 0.5))
+    m
+}
+
+/// Spacing of the ribs around the lit core.
+priv const RIB: f32 = 0.18
+
+/// Thin steel ribs around the lit core, so its light escapes in bands, and the stem below.
+priv fn column_mesh() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    for i in 0..18 {
+        let y = -0.42 - RIB * i.to_f32()
+        m.push_mesh(bloodshot.Mesh3D.cylinder(0.45, 0.055, 24, true), bloodshot.Transform3D.at(v(0.0, y, 0.0)))
+    }
+    m.push_mesh(bloodshot.Mesh3D.cylinder(0.43, STEM, 24, true), bloodshot.Transform3D.at(v(0.0, -3.55 - 0.5 * STEM, 0.0)))
+    m
+}
+
+/// Column height under a cap at `h`: the next rib step up. The ribs then hold still while the cap
+/// uncovers them one at a time. Ribs that slid with the cap would strobe.
+priv fn column_y(h: f32) -> f32 { RIB * std.f32.ceil(h / RIB) }
+
+/// The button seated in the cap's bore. It lights when the wave passes.
+priv fn button_mesh() -> bloodshot.Mesh3D {
+    bloodshot.Mesh3D.lathe_profile([
+        bloodshot.profile3d(0.0, -0.20), bloodshot.profile3d(0.283, -0.20)
+        bloodshot.profile3d(0.283, -0.034), bloodshot.profile3d(0.277, -0.022), bloodshot.profile3d(0.264, -0.016)
+        bloodshot.profile3d(0.18, -0.022), bloodshot.profile3d(0.0, -0.030)
+    ], bloodshot.LatheOptions { segments: 40u32, crease_deg: 40.0 })
+}
+
+/// The lit core behind the ribs. It also shines up through the gap around the button.
+priv fn core_mesh() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    m.push_mesh(bloodshot.Mesh3D.cylinder(0.345, 3.26, 24, true), bloodshot.Transform3D.at(v(0.0, -1.89, 0.0)))
+    m
+}
+
+/// A steel needle whose tip is the origin.
+priv fn needle_mesh() -> bloodshot.Mesh3D {
+    bloodshot.Mesh3D.lathe_profile([
+        bloodshot.profile3d(0.0, 0.02), bloodshot.profile3d(0.052, 0.0), bloodshot.profile3d(0.066, 0.012)
+        bloodshot.profile3d(0.074, 0.9), bloodshot.profile3d(0.20, 1.25), bloodshot.profile3d(0.20, 7.0)
+    ], bloodshot.LatheOptions { segments: 48u32, crease_deg: 50.0 })
+}
+
+/// How much of the heart has formed, 0 to 1.
+priv fn heartness(t: f32) -> f32 { blend(t, 13.9, 16.4) }
+
+/// The flight line through the trench.
+priv fn trench_x(z: f32) -> f32 { 2.3 * std.f32.sin(z * 0.19 + 0.4) }
+
+/// Height and light of one piston at `t`.
+priv fn pose(p: Piston, t: f32) -> (f32, f32) {
+    let still = 0.075 * p.jitter
+    if t >= shot_s(REST_BEAT) {
+        // The machine spells its own name. Letters rise in order, then go out from the edges inward.
+        let since = t - shot_s(REST_BEAT)
+        let beat = last_light(t - 0.004 * p.r)
+        if p.letter < 0.0 { return (still - 0.25, 0.05 * beat) }
+        let at = 0.10 * p.letter + 0.16 * p.seed
+        let rise = if since > at { 1.0 - std.f32.exp(-(since - at) / 0.13) * std.f32.cos((since - at) * 7.0) } else { 0.0 }
+        let last = 23.15 + 0.55 * (1.0 - p.r / 27.5)
+        let lit = 1.0 - blend(t, last - 0.18, last + 0.06)
+        return (still - 0.25 + rise * (1.7 + 0.35 * beat), lit * std.f32.min(1.0, std.f32.max(rise, 0.0)) * (0.60 + 0.66 * beat))
+    }
+    let heart = heartness(t)
+    let reach = p.r + (p.q * HEART - p.r) * heart
+    let delay = reach / (WAVE_SPEED + 5.0 * heart)
+    let fade = 1.0 / (1.0 + 0.035 * reach)
+    let wave = push_at(t, delay) * fade
+    let light = light_at(t, delay, if t < shot_s(FLIGHT_BEAT) { 0.62 } else { 0.36 }) * fade
+    // In the close shot the struck piston leads, so its neighbors never hide the drop.
+    let tall = if t < shot_s(WIDE_BEAT) { 0.34 + 0.86 * std.f32.exp(-p.r * p.r / 0.8) }
+        else if t < shot_s(FLIGHT_BEAT) { 0.55 }
+        else { 1.0 }
+    let h = still + tall * wave
+    let glow = light
+
+    let flight = blend(t, shot_s(FLIGHT_BEAT) - 0.01, shot_s(FLIGHT_BEAT)) * (1.0 - blend(t, shot_s(CRANE_BEAT) - 0.01, shot_s(CRANE_BEAT)))
+    if flight > 0.0 {
+        let off = std.f32.abs(p.x - trench_x(p.z))
+        let wall = blend(off, 2.5, 5.8)
+        h = still + wall * (1.1 + 2.1 * p.seed) + (0.35 + 0.15 * wall) * wave - 0.25 * (1.0 - wall)
+        // A steady ember between beats keeps the ribs from blinking as they pass.
+        glow = (0.30 + 0.45 * light) * (0.55 + 0.65 * p.seed)
+    }
+    if heart > 0.0 {
+        let beat = light_at(t, 0.0, 0.30)
+        let edge = 1.0 + 0.045 * beat
+        let inside = 1.0 - blend(p.q, edge - 0.05, edge + 0.05)
+        let rim = std.f32.exp(-(p.q - 0.93) * (p.q - 0.93) / 0.012)
+        let dome = std.f32.sqrt(std.f32.max(0.0, 1.0 - 0.8 * p.q * p.q))
+        let hh = inside * (1.2 + 2.2 * dome + 0.5 * wave) + (1.0 - inside) * (still + 0.40 * wave - 0.35)
+        let hg = inside * (0.42 + 0.58 * light + 0.30 * rim) + (1.0 - inside) * 0.05 * light
+        h += (hh - h) * heart
+        glow += (hg - glow) * heart
+    }
+    (h, glow)
+}
+
+/// Fall under gravity from the needle to the center cap.
+priv const TIP_Y: f32 = 3.05
+
+/// Center height and vertical stretch of the drop.
+priv fn drop_pose(t: f32) -> (f32, f32, f32) {
+    if t < RELEASE_S {
+        let grow = blend(t, 0.3, 2.9)
+        let size = 0.42 + 0.58 * grow
+        let sag = 0.10 * grow + 0.015 * grow * std.f32.sin(t * 9.0)
+        return (TIP_Y - DROP_R * size * (1.0 + sag) * 0.96, 1.0 + sag, size)
+    }
+    if t < IMPACT_S {
+        let u = between(t, RELEASE_S, IMPACT_S)
+        let from = TIP_Y - DROP_R * 1.10 * 0.96
+        let ring = 0.10 * std.f32.exp(-u * 3.0) * std.f32.cos(u * 15.0)
+        return (from + (DROP_R * 0.95 - from) * u * u, 1.0 + ring + 0.06 * u, 1.0)
+    }
+    let age = t - IMPACT_S
+    let wobble = std.f32.exp(-age / 0.22)
+    let flat = 0.55 - 0.32 * wobble * std.f32.cos(age * 17.0) * std.f32.min(1.0, age / 0.03)
+    let settle = std.f32.min(1.0, age / 0.03)
+    let sy = 0.95 + (flat - 0.95) * settle
+    (sy * DROP_R, sy, 1.0)
+}
+
+/// Position of one bead from the crown, `age` seconds after impact.
+priv fn bead_pose(b: Bead, age: f32) -> bloodshot.V3 {
+    let g: f32 = 9.0
+    let flight = 2.0 * b.vy / g
+    let a = std.f32.min(age, flight)
+    v(b.vx * a, 0.03 + b.vy * a - 0.5 * g * a * a, b.vz * a)
+}

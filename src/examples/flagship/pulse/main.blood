@@ -1,0 +1,295 @@
+/// Pulse. One red drop lands on a dead machine of steel pistons, and the machine grows a heartbeat.
+/// 24 seconds, 75 BPM. Geometry, light, type and score are all written here; no footage or samples.
+namespace bloodshot.pulse
+
+priv const MONO: u8 = 17u8
+priv const ASH: ui.Color = ui.Color.srgb(238u8, 230u8, 222u8, 1.0)
+
+pub struct Machine {
+    priv field: Vec<Piston>
+    priv crown: Vec<Bead>
+    priv steel: bloodshot.MeshId
+    priv core: bloodshot.MeshId
+    priv ball: bloodshot.MeshId
+    priv button: bloodshot.MeshId
+    priv dark: bloodshot.MeshId
+    priv column: bloodshot.MeshId
+    priv needle: bloodshot.MeshId
+    priv panel: bloodshot.MeshId
+    priv still: bloodshot.DisplayLine
+    priv alive: bloodshot.DisplayLine
+    priv credit: bloodshot.DisplayLine
+}
+
+priv fn glide(t: f32, from: f32, to: f32) -> f32 {
+    bloodshot.ease_at(bloodshot.Ease.Bezier { x1: 0.42, y1: 0.0, x2: 0.22, y2: 1.0 }, between(t, from, to))
+}
+
+priv fn lens(eye: bloodshot.V3, target: bloodshot.V3, fov: f32, focus: f32, pupil: f32, roll: f32) -> bloodshot.Camera3D {
+    bloodshot.Camera3D {
+        eye, target, fov_y_deg: fov, focus_distance: focus, lens_radius: pupil, roll_deg: roll, blades: 7u32
+    }
+}
+
+/// `shot` picks the angle, so the shutter's closing pose stays on its own side of a cut.
+priv fn camera(shot: f32, t: f32) -> bloodshot.Camera3D {
+    if shot < shot_s(WIDE_BEAT) {
+        // The drop and the piston it will strike, in one frame.
+        let u = t / shot_s(WIDE_BEAT)
+        let eye = v(1.75 - 0.75 * u, 2.05 - 0.30 * u, 6.6 - 0.75 * u)
+        let target = v(0.0, 1.62 - 0.22 * u, 0.0)
+        return lens(eye, target, 34.0, eye.distance(v(0.0, 0.9, 0.12)), 0.055, 0.0)
+    }
+    if shot < shot_s(FLIGHT_BEAT) {
+        let u = between(t, shot_s(WIDE_BEAT), shot_s(FLIGHT_BEAT))
+        let eye = v(-6.0 + 1.0 * u, 6.4 - 0.3 * u, 16.6 - 1.0 * u)
+        return lens(eye, v(0.0, 2.1, 0.0), 44.0, eye.distance(v(-1.5, 0.0, 4.5)), 0.05, 0.0)
+    }
+    if shot < shot_s(CRANE_BEAT) {
+        let u = between(t, shot_s(FLIGHT_BEAT), shot_s(CRANE_BEAT))
+        let z = 17.5 - 6.0 * u
+        let ahead = z - 5.0
+        let eye = v(trench_x(z), 1.75, z)
+        let bend = trench_x(z - 2.5) - 2.0 * trench_x(z) + trench_x(z + 2.5)
+        return lens(eye, v(trench_x(ahead), 0.95, ahead), 52.0, 6.0, 0.03, 9.0 * bend)
+    }
+    if shot < shot_s(REST_BEAT) {
+        // Pull up the outside of an arc until the pattern can be read.
+        let u = glide(t, shot_s(CRANE_BEAT), 18.2)
+        let hold = between(t, 17.6, shot_s(REST_BEAT))
+        let tilt = (34.0 + 47.0 * u) * std.f32.PI / 180.0
+        let far = 23.0 * std.f32.exp(u * 0.553) - 1.0 * hold
+        let swing = 0.22 * (1.0 - u)
+        let flat = far * std.f32.cos(tilt)
+        let eye = v(flat * std.f32.sin(swing), far * std.f32.sin(tilt), flat * std.f32.cos(swing))
+        return lens(eye, v(0.0, 0.6 * (1.0 - u), -0.35 * u), 40.0, far, 0.02, 0.0)
+    }
+    // The title: low enough to see the letters stand, high enough to read them.
+    let u = between(t, shot_s(REST_BEAT), shot_s(BEATS))
+    let tilt = (60.0 + 5.0 * u) * std.f32.PI / 180.0
+    let far = 66.0 - 5.0 * u
+    let eye = v(-2.0 + 2.0 * u, far * std.f32.sin(tilt), far * std.f32.cos(tilt))
+    lens(eye, v(0.0, 0.0, 0.8), 36.0, eye.distance(v(0.0, 1.0, 3.0)), 0.10, 0.0)
+}
+
+/// Ember to hot. Stays red: the green and blue only open at the very top.
+priv fn heat(g: f32) -> bloodshot.V3 {
+    let x = std.f32.min(g, 1.6)
+    v(2.6 * x + 1.9 * x * x, 0.035 * x + 0.17 * x * x * x, 0.022 * x + 0.05 * x * x * x)
+}
+
+priv fn steel() -> bloodshot.Material3D {
+    bloodshot.Material3D {
+        albedo: v(0.30, 0.31, 0.335), metallic: 1.0, roughness: 0.34
+        texture_strength: 0.35, texture_scale: 9.0
+    }
+}
+
+priv fn ruby() -> bloodshot.Material3D {
+    bloodshot.Material3D {
+        albedo: v(1.0, 1.0, 1.0), roughness: 0.02, ior: 1.16, transmission: 1.0
+        sigma_a: v(0.25, 7.5, 6.0), transparent_shadows: true
+    }
+}
+
+/// A plain lit disc on the horizon, the only thing in this world besides the machine.
+priv fn moon(m: Machine, mut s: bloodshot.Scene3D, at: bloodshot.V3, size: f32, level: f32) {
+    s.instance(m.ball, bloodshot.Transform3D.at(at).scaled(size, size, size), bloodshot.Material3D {
+        albedo: v(0.0, 0.0, 0.0), roughness: 1.0, emission: v(0.80, 0.90, 1.0).mul(level)
+    })
+}
+
+priv fn expose(m: Machine, mut s: bloodshot.Scene3D, t: f32, shutter: f32) {
+    let shot = t + 0.0005
+    let close = t + shutter
+    let macro_shot = shot < shot_s(WIDE_BEAT)
+    s.begin_shutter(camera(shot, t), camera(shot, close), bloodshot.Trace3D {
+        spp: 64u32, bounces: 4u32, denoise_passes: 3u32, coverage_filter: 0.6, firefly_limit: 8.0
+        environment: v(0.006, 0.007, 0.010), exposure: 1.0
+        fog: bloodshot.Fog {
+            density: if macro_shot { 0.020 } else if shot >= shot_s(CRANE_BEAT) { 0.004 } else { 0.014 }, start_m: 6.0, height_falloff: 0.10
+            color: v(0.007, 0.0065, 0.009)
+        }
+    })
+    let up = v(0.0, 1.0, 0.0)
+    // The world is lit from behind by one cold strip. The machine supplies the warmth.
+    let dawn = 0.45 + 0.55 * blend(t, 0.0, 2.4)
+    let cold = v(0.62, 0.78, 1.0)
+    if macro_shot {
+        // A pale moon sits straight behind the drop, so the liquid shows as a lit red lens.
+        moon(m, mut s, v(-6.6, 4.7, -33.0), 5.8, 1.05 * dawn)
+        let x = -7.0 + 3.4 * dawn
+        s.area_light(m.panel, v(x, 4.4, -5.5), v(0.0, 0.6, 0.0), up, 2.0, 5.0, cold.mul(420.0 * dawn))
+        s.area_light(m.panel, v(5.0, 3.6, 3.2), v(0.0, 1.2, 0.0), up, 0.7, 4.2, cold.mul(56.0 * dawn))
+    } else if shot >= shot_s(REST_BEAT) {
+        let dusk = 1.0 - blend(t, 22.6, 23.6)
+        s.area_light(m.panel, v(-52.0, 30.0, -34.0), v(0.0, 0.0, 0.0), up, 30.0, 12.0, cold.mul(8500.0 * dusk))
+    } else {
+        let top = blend(t, 14.6, 17.0)
+        if shot < shot_s(CRANE_BEAT) {
+            let low = shot < shot_s(FLIGHT_BEAT)
+            moon(m, mut s, if low { v(9.0, 7.0, -72.0) } else { v(2.0, 12.0, -74.0) }, if low { 10.5 } else { 12.0 }, 1.25)
+        }
+        s.area_light(m.panel, v(-20.0, 13.0, -30.0), v(0.0, 0.0, 0.0), up, 36.0, 9.0, cold.mul(15000.0 * (1.0 - 0.94 * top)))
+        s.area_light(m.panel, v(-34.0, 18.0, 6.0), v(0.0, 0.0, 0.0), up, 10.0, 10.0, cold.mul(3800.0 * (1.0 - 0.55 * top)))
+    }
+
+    let body = steel()
+    let cam = camera(shot, t)
+    for p in m.field {
+        // Leave out what stands well behind the lens; it only costs memory.
+        if (p.x - cam.eye.x) * (cam.target.x - cam.eye.x) + (p.z - cam.eye.z) * (cam.target.z - cam.eye.z) < 0.0
+            && cam.eye.distance(v(p.x, cam.eye.y, p.z)) > 7.0 && cam.eye.y < 8.0 { continue }
+        let (h, glow) = pose(p, t)
+        let (h1, _) = pose(p, close)
+        let turn = (p.seed - 0.5) * 0.035
+        let open = bloodshot.Transform3D.at(v(p.x, h, p.z)).yaw(turn)
+        let shut = bloodshot.Transform3D.at(v(p.x, h1, p.z)).yaw(turn)
+        let lit = bloodshot.Material3D { albedo: v(0.02, 0.014, 0.014), roughness: 0.5, emission: heat(glow) }
+        let button = bloodshot.Material3D { emission: heat(glow * glow).mul(0.85), ..steel() }
+        // An unlit core sits in full shadow and an unlit button is plain steel, so both fold into one mesh.
+        let moves = std.f32.abs(h1 - h) > 0.0004
+        if glow < 0.004 {
+            if moves { s.moving_instance(m.dark, open, shut, body) } else { s.instance(m.dark, open, body) }
+            continue
+        }
+        let post = bloodshot.Transform3D.at(v(p.x, column_y(h), p.z)).yaw(turn)
+        s.instance(m.column, post, body)
+        s.instance(m.core, post, lit)
+        if moves {
+            s.moving_instance(m.steel, open, shut, body)
+            s.moving_instance(m.button, open, shut, button)
+        } else {
+            s.instance(m.steel, open, body)
+            s.instance(m.button, open, button)
+        }
+    }
+
+    // The drop and its crown exist only where the lens can find them.
+    if macro_shot {
+        let (y, sy, size) = drop_pose(t)
+        let (y1, sy1, size1) = drop_pose(close)
+        let (seat, _) = pose(m.center(), t)
+        let (seat1, _) = pose(m.center(), close)
+        let landed: f32 = if t >= IMPACT_S { 1.0 } else { 0.0 }
+        let wide = DROP_R * size / std.f32.sqrt(sy)
+        let wide1 = DROP_R * size1 / std.f32.sqrt(sy1)
+        s.moving_instance(m.ball,
+            bloodshot.Transform3D.at(v(0.0, y + landed * (seat - 0.026), 0.0)).scaled(wide, DROP_R * size * sy, wide),
+            bloodshot.Transform3D.at(v(0.0, y1 + landed * (seat1 - 0.026), 0.0)).scaled(wide1, DROP_R * size1 * sy1, wide1), ruby())
+        s.instance(m.needle, bloodshot.Transform3D.at(v(0.0, TIP_Y, 0.0)), bloodshot.Material3D {
+            albedo: v(0.62, 0.63, 0.66), metallic: 1.0, roughness: 0.16
+        })
+        if t >= IMPACT_S {
+            for b in m.crown {
+                let a = bead_pose(b, t - IMPACT_S)
+                let c = bead_pose(b, close - IMPACT_S)
+                s.moving_instance(m.ball, bloodshot.Transform3D.at(a).scaled(b.size, b.size, b.size),
+                    bloodshot.Transform3D.at(c).scaled(b.size, b.size, b.size), ruby())
+            }
+        }
+    }
+}
+
+priv fn Machine.center(m: Machine) -> Piston {
+    m.field[m.field.len() / 2]
+}
+
+impl bloodshot.Painter for Machine {
+    fn draw(m: Machine, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut view: ui.View<bloodshot.PreviewMsg>) {
+        view.stack("pulse", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut view =>
+            let t = bloodshot.secs(sample.t_ns)
+            expose(m, mut stage.scene3d, t, stage.shutter_s)
+            stage.set_cinema_grade(bloodshot.gpu.CinemaGrade {
+                bloom_threshold: 1.1, bloom_intensity: 0.10, bloom_radius_px: 26.0, star_intensity: 0.0
+                halation_intensity: 0.05, vignette: 0.24, log_contrast: 1.08, grain: 0.012
+                grain_seed: sample.frame.to_u32() + 1u32
+            })
+            // The line sits in the empty sky beside the moon.
+            let hush = 1.0 - blend(t, 2.75, 3.15)
+            m.still.draw(mut stage, bloodshot.DisplaySpot { x: 72.0, y: 150.0, align: 0.0, ink: ASH, alpha: blend(t, 0.5, 1.0) * hush })
+            m.alive.draw(mut stage, bloodshot.DisplaySpot { x: 72.0, y: 174.0, align: 0.0, ink: ASH, alpha: blend(t, 0.9, 1.4) * hush })
+
+            m.credit.draw(mut stage, bloodshot.DisplaySpot {
+                x: 480.0, y: 496.0, align: 0.5, ink: ASH, alpha: blend(t, 21.2, 21.8) * (1.0 - blend(t, 22.9, 23.5))
+            })
+            let dark = blend(t, 23.6, 23.95)
+            if dark > 0.0 {
+                let _ = bloodshot.draw_panel(mut view, "out", ui.Rect.new(0.0, 0.0, 960.0, 540.0), bloodshot.PanelSpec { fill: ui.Color.srgb(0u8, 0u8, 0u8, dark) })
+            }
+        }
+    }
+}
+
+priv fn build_scene(path: str) -> bloodshot.Scene<Machine> needs { std.sys.Fs, bloodshot.TextHost } fails { bloodshot.Error } {
+    let fonts: Vec<bloodshot.FontSpec> = [
+        bloodshot.FontSpec { slot: MONO, spec: "assets/fonts/ibm-plex-mono-400.ttf" }
+    ]
+    for f in fonts {
+        if !bloodshot.register_font_file(f.spec, f.slot) {
+            fail bloodshot.err(.Host, "Pulse needs ${f.spec}; run it from the repository root")
+        }
+    }
+    let g = clock()
+    let seq = bloodshot.Seq.new()
+    let marks: [(str, u64); 7] = [
+        ("Still", 0), ("Impact", 5), ("Wake", WIDE_BEAT), ("Flight", FLIGHT_BEAT)
+        ("Rise", CRANE_BEAT), ("Heart", 21), ("Pulse", REST_BEAT)
+    ]
+    for (name, beat) in marks {
+        seq.seek(g.beat_ns(beat))
+        let _ = seq.beat(name)
+    }
+    seq.seek(g.beat_ns(BEATS))
+
+    let bank = bloodshot.Geometry3D {}
+    let dark = steel_mesh()
+    dark.push_mesh(button_mesh(), bloodshot.Transform3D {})
+    dark.push_mesh(column_mesh(), bloodshot.Transform3D {})
+    let small = bloodshot.DisplayFace { slot: MONO, size_pt: 15.0, tracking_em: 0.10 }
+    let machine = Machine {
+        field: pistons(), crown: beads()
+        steel: bank.add(steel_mesh()), core: bank.add(core_mesh())
+        ball: bank.add(bloodshot.Mesh3D.icosphere(1.0, 4u32)), button: bank.add(button_mesh()), dark: bank.add(move dark), column: bank.add(column_mesh()), needle: bank.add(needle_mesh())
+        panel: bank.add(bloodshot.Mesh3D.panel())
+        still: bloodshot.DisplayLine.shape("NOTHING IN THIS", small)?
+        alive: bloodshot.DisplayLine.shape("MACHINE IS ALIVE", small)?
+        credit: bloodshot.DisplayLine.shape("EVERY FRAME AND EVERY SOUND WRITTEN IN BLOOD", small)?
+    }
+    bloodshot.write_wav_i16(path, soundtrack())?
+    bloodshot.Scene<Machine> {
+        title: "Pulse", duration_ns: g.beat_ns(BEATS), tl: seq.compile_timeline()?
+        spec: bloodshot.CanvasSpec { deep: true, ..bloodshot.CanvasSpec.hd1080p60() }
+        rig: move machine, geometry: move bank, fonts: move fonts
+        cuts: [g.beat_ns(WIDE_BEAT), g.beat_ns(FLIGHT_BEAT), g.beat_ns(CRANE_BEAT), g.beat_ns(REST_BEAT)]
+        audio: [bloodshot.AudioClip.single(path)]
+    }
+}
+
+/// Run Pulse with explicit film arguments. The score is synthesized to a temporary WAV for the run.
+pub fn run(args: Vec<str>) -> u8 needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock,
+    ui.WindowHost, bloodshot.Host, bloodshot.TextHost
+} {
+    let params = try { bloodshot.FilmParams.parse(args)? } catch { u => return cli.report(u) }
+    try {
+        params.apply_cli_overrides()?
+        match params.finish()? {
+            .Some(opts) => {
+                let (pid, nonce) = std.sys.Fs.temp_seed("pulse")
+                let wav = std.path.join_in(std.path.host_flavor(), std.sys.temp_dir(), "bloodshot-pulse-${pid}-${nonce}.wav")
+                defer { std.sys.Fs.remove(wav) ?? () }
+                bloodshot.run_scene_cli(build_scene(wav)?, opts)
+            }
+            .None => 0u8
+        }
+    } catch {
+        e => { std.sys.Stdio.eprintln("Pulse: ${e.detail}"); 1u8 }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        run(std.os.args())
+    }
+}
