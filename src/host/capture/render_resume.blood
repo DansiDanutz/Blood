@@ -449,8 +449,8 @@ priv fn stream_staged_render<Rig: Painter>(
                 miss_idx += 1
                 if prev_rendered is .Some(pf) && pf + 1 != f { prev_hash = .None }
                 let frame_blur = blur_for_frame(blur, shutter_ranges, f)
-                let n_sub = resolve_frame_samples_host(scene, spec, frame_blur, f, total_frames, sh.window, mut probe)
-                let req = FrameRenderSpec { output: spec, frame: f, n_sub, blur: frame_blur, av_handle: 0 }
+                let (n_sub, eval_ready) = resolve_frame_samples_eval_host(scene, spec, frame_blur, f, frame_to_ns(f, spec.fps), total_frames, sh.window, mut eval, mut probe)
+                let req = FrameRenderSpec { output: spec, frame: f, n_sub, blur: frame_blur, eval_ready, av_handle: 0 }
                 let hit = render_frame_gpu(scene, req, mut sh, mut eval, mut lx, mut prev_hash)?
                 warn_skipped_scene3d(eval.stage.scene3d, mut warned_skip_bits)
                 if hit && has_prev && prev_png.len() > 0 {
@@ -581,21 +581,7 @@ priv fn render_video_resumable<Rig: Painter>(
     let count = end_frame - start_frame
     let total_frames = total_frames_for(scene.duration_ns, spec.fps)
 
-    let verify_ms: u64 = 0
-    if options.verify_before_render {
-        let clipped = start_frame > 0 || end_frame < total_frames
-        let vcfg = VerifyConfig {
-            check_audio: options.check_lufs && include_audio,
-            from_frame: if clipped { start_frame } else { 0 },
-            to_frame: if clipped { .Some(end_frame) } else { .None },
-            ..VerifyConfig.default()
-        }
-        let rep = verify_with_spec(scene, spec, SfText {}, vcfg)?
-        verify_ms = rep.elapsed_ms
-        if !rep.clean() {
-            fail err(ErrorKind.Verify, "pre-render verify failed: ${rep.summary()}")
-        }
-    }
+    let verify_ms = verify_before_render_gate(scene, spec, blur, start_frame, end_frame, total_frames, options, include_audio)?
 
     let t0 = std.sys.Clock.now()
     if options.log_progress {

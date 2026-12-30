@@ -47,39 +47,6 @@ BLOODSHOT_EXPORT void bloodshot_pathtrace_region(uint32_t x, uint32_t y, uint32_
 }
 BsTraceRegion bs_trace_region(void) { return g_traceRegion; }
 
-static BsTraceRegion resolve_trace_roi(const BsTrace *frame, uint32_t w, uint32_t h,
-                                       bool temporal, bool oidn, unsigned passes,
-                                       bool bilateral, bool *outCropped) {
-    const BsTraceRegion full = { 0u, 0u, w, h };
-    *outCropped = false;
-    const uint32_t scale = frame->detail2x ? 2u : 1u;
-    if (temporal || frame->viewerBatch || g_traceRegion.w == 0u || g_traceRegion.h == 0u ||
-        g_traceRegion.x >= w/scale || g_traceRegion.y >= h/scale)
-        return full;
-    const uint32_t cx = g_traceRegion.x * scale, cy = g_traceRegion.y * scale;
-    const uint32_t cw = MIN(g_traceRegion.w, (w - cx)/scale) * scale;
-    const uint32_t ch = MIN(g_traceRegion.h, (h - cy)/scale) * scale;
-    if (cx == 0u && cy == 0u && cw == w && ch == h) return full;
-    const float *c = frame->camera;
-    const bool adaptive = c[BS_CAM_ADAPTIVE_ERROR] > 0.0f && c[BS_CAM_MIN_SPP] < c[BS_CAM_SPP];
-    uint32_t halo = 0u;
-    if (oidn) halo = MAX(halo, 16u);
-    if (passes > 0u && !oidn) {
-        const uint32_t rad = frame->studioMIS ? 4u : 2u;
-        const uint32_t ah = MIN(128u, rad * ((1u << MIN(passes, 6u)) - 1u));
-        halo = MAX(halo, frame->coverageFilter > 0.0f ? MAX(ah, 4u) : ah);
-    }
-    if (frame->postHalo > 0u) halo = MAX(halo, frame->postHalo * scale);
-    if (bilateral) halo = MAX(halo, 8u);
-    if (adaptive) halo += 2u; // 3x3 dilation in adapt_step (also protects denoiser halo edge)
-    const uint32_t x0 = cx > halo ? cx - halo : 0u;
-    const uint32_t y0 = cy > halo ? cy - halo : 0u;
-    const uint32_t x1 = (uint32_t)MIN((uint64_t)w, (uint64_t)cx + cw + halo);
-    const uint32_t y1 = (uint32_t)MIN((uint64_t)h, (uint64_t)cy + ch + halo);
-    if (x0 == 0u && y0 == 0u && x1 == w && y1 == h) return full;
-    *outCropped = true;
-    return (BsTraceRegion){ x0, y0, x1 - x0, y1 - y0 };
-}
 
 static inline bool error(char *err, size_t cap, const char *msg) { return bs_trace_err(err, cap, msg); }
 
@@ -181,6 +148,46 @@ BLOODSHOT_EXPORT uint32_t bloodshot_viewer_slice(uint32_t enabled) {
 #include "pathtrace_strips.h"
 #include "pathtrace_bands.h"
 static_assert(EmptyPrefixBytes >= AdaptStateBytes, "empty prefix placeholder must fit AdaptState");
+
+static BsTraceRegion resolve_trace_roi(const BsTrace *frame, uint32_t w, uint32_t h,
+                                       bool temporal, bool oidn, unsigned passes,
+                                       bool bilateral, bool *outCropped) {
+    const BsTraceRegion full = { 0u, 0u, w, h };
+    *outCropped = false;
+    const uint32_t scale = frame->detail2x ? 2u : 1u;
+    if (temporal || frame->viewerBatch || g_traceRegion.w == 0u || g_traceRegion.h == 0u ||
+        g_traceRegion.x >= w/scale || g_traceRegion.y >= h/scale)
+        return full;
+    const uint32_t cx = g_traceRegion.x * scale, cy = g_traceRegion.y * scale;
+    const uint32_t cw = MIN(g_traceRegion.w, (w - cx)/scale) * scale;
+    const uint32_t ch = MIN(g_traceRegion.h, (h - cy)/scale) * scale;
+    if (cx == 0u && cy == 0u && cw == w && ch == h) return full;
+    const float *c = frame->camera;
+    const bool adaptive = c[BS_CAM_ADAPTIVE_ERROR] > 0.0f && c[BS_CAM_MIN_SPP] < c[BS_CAM_SPP];
+    uint32_t halo = 0u;
+    if (oidn) halo = MAX(halo, 16u);
+    if (passes > 0u && !oidn) {
+        const uint32_t rad = frame->studioMIS ? 4u : 2u;
+        const uint32_t ah = MIN(128u, rad * ((1u << MIN(passes, 6u)) - 1u));
+        halo = MAX(halo, frame->coverageFilter > 0.0f ? MAX(ah, 4u) : ah);
+    }
+    if (frame->postHalo > 0u) halo = MAX(halo, frame->postHalo * scale);
+    if (bilateral) halo = MAX(halo, 8u);
+    if (adaptive && bs_trace_lanes(frame) == 4u && c[BS_CAM_HISTORY_COUNT] == 0.0f) {
+        // Each non-final adapt_step 3x3 window can propagate a crop-edge decision 1 px inward.
+        uint32_t ws[AdaptMaxWaves], we[AdaptMaxWaves];
+        const uint32_t nw = adapt_build_waves((uint32_t)c[BS_CAM_SPP], (uint32_t)c[BS_CAM_MIN_SPP], ws, we);
+        if (nw > 1u) halo += nw - 1u;
+    }
+    if (frame->detail2x && (halo & 1u)) ++halo;
+    const uint32_t x0 = cx > halo ? cx - halo : 0u;
+    const uint32_t y0 = cy > halo ? cy - halo : 0u;
+    const uint32_t x1 = (uint32_t)MIN((uint64_t)w, (uint64_t)cx + cw + halo);
+    const uint32_t y1 = (uint32_t)MIN((uint64_t)h, (uint64_t)cy + ch + halo);
+    if (x0 == 0u && y0 == 0u && x1 == w && y1 == h) return full;
+    *outCropped = true;
+    return (BsTraceRegion){ x0, y0, x1 - x0, y1 - y0 };
+}
 
 // Each group is exactly one Apple SIMD group. Reuse allocation, never
 // history: iteration zero does not read the preceding exposure.
@@ -322,12 +329,7 @@ bool bs_trace_render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedT
     id<MTLTexture> guideOutput = frame->primary;
     if (frame->detail2x) {
         plate = &detailPlate;
-        if (backdrop && !(backdrop = detail_backdrop(cb, backdrop, w, h, err, cap))) return false;
-        if (guideOutput) {
-            frame->primary = bs_metal_texture(MTLPixelFormatRG32Float, w, h,
-                                               MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, 1);
-            if (!frame->primary) return error(err, cap, "Scene3D 2x primary allocation failed");
-        }
+        if (!detail_prepare(cb, frame, &backdrop, guideOutput != nil, warm, w, h, err, cap)) return false;
     }
     const float *c = frame->camera;
     unsigned moving = bs_traversal(frame);
@@ -399,12 +401,11 @@ bool bs_trace_render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedT
     }
     bool cropped = false;
     const BsTraceRegion roi = resolve_trace_roi(frame, w, h, temporal || merge, oidn, passes, bilateral, &cropped);
-    const bool adaptive = c[BS_CAM_ADAPTIVE_ERROR] > 0.0f && c[BS_CAM_MIN_SPP] < c[BS_CAM_SPP];
-    const bool bandEligible = !warm && !temporal && !merge && !oidn && !adaptive && !di && !post &&
+    const bool bandEligible = !warm && !temporal && !merge && !oidn && !di && !post &&
                               !aov.mask && !reveal && !frame->viewerBatch && !frame->viewerDraft &&
                               !wantIds && !guideOutput && !(frame->detail2x && backdrop);
     BsBandPlan bandPlan = {0};
-    if (!plan_trace_bands(frame, w, h, roi, cropped, bandEligible, passes, &bandPlan, err, cap))
+    if (!plan_trace_bands(cb.device, frame, w, h, roi, cropped, bandEligible, passes, &bandPlan, err, cap))
         return false;
     uint32_t aw = (w+1)/2, ah = (h+1)/2;
     if (bandPlan.compact) {
@@ -485,6 +486,7 @@ bool bs_trace_render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedT
         id<MTLBlitCommandEncoder> clr = bs_metal_blit(cb, "Scene3D clear crop plate", err, cap);
         if (!clr) return false;
         [clr fillBuffer:plate->buf range:NSMakeRange(0, (NSUInteger)plate->bpr * h) value:0];
+        if (frame->detail2x && frame->primary) detail_clear_primary(clr, plate, frame->primary, w, h);
         [clr endEncoding];
     }
     id<MTLTexture> raw=passes || post ? radiance[0] : plate->tex;
@@ -531,7 +533,7 @@ bool bs_trace_render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedT
         if (c[BS_CAM_ADAPTIVE_ERROR] > 0) minSpp = fminf(minSpp, c[BS_CAM_MIN_SPP]);
         if (!(cb = bs_trace_oidn_frame(cb, s0, s1, sg, albedo, guide,
         air ? radiance[passes % 2] : plate->tex, roi.x, roi.y, roi.w, roi.h,
-        frame->mediums.lit, minSpp >= 2.0f, err, cap)))
+        frame->mediums.lit || frame->plume != nil, minSpp >= 2.0f, err, cap)))
             return false;
     } else if (passes > 0u) {
         id<MTLTexture> finalDst = !post ? plate->tex : radiance[passes % 2u];
@@ -592,7 +594,8 @@ bool bs_trace_render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedT
     return !aov.mask || bs_trace_aov_write(&aov,(uint32_t)c[BS_CAM_SAMPLE_TICK],err,cap);
 }
 
-static bool finish_trace(BsTrace *frame, bool ok) {
+static bool finish_trace(BsTrace *frame, id<MTLTexture> primary, bool ok) {
+    frame->primary = primary;
     if (!ok) {
         (void)bs_trace_oidn_finish(NULL, 0u);
         viewerIdW = viewerIdH = 0;
@@ -609,13 +612,14 @@ static bool finish_trace(BsTrace *frame, bool ok) {
 bool bs_trace_render(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedTex *plate, id<MTLTexture> backdrop,
                      uint32_t w, uint32_t h, char *err, size_t cap) {
     sync_bank();
+    id<MTLTexture> primary = frame->primary;
     if (frame->detail2x) {
         if (w > 8192 || h > 8192)
-            return finish_trace(frame,error(err,cap,"Scene3D trace detail 2 exceeds Metal's 16384 pixel limit (maximum output 8192 per axis)"));
+            return finish_trace(frame,primary,error(err,cap,"Scene3D trace detail 2 exceeds Metal's 16384 pixel limit (maximum output 8192 per axis)"));
         w *= 2;
         h *= 2;
-    } else if (detailPlate.buf) {
-        detailPlate = (BsSharedTex){0};
+    } else {
+        detail_release();
     }
     if (frame->mergeCount) {
         const char *skip = backdrop ? "backdrop"
@@ -625,21 +629,21 @@ bool bs_trace_render(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedTex *plate
             : frame->spheres.totalCount ? "spheres"
             : NULL;
         if (!skip)
-            return finish_trace(frame, bs_trace_render_merge(cb, frame, plate, &features, w, h, err, cap));
+            return finish_trace(frame, primary, bs_trace_render_merge(cb, frame, plate, &features, w, h, err, cap));
         if (getenv("BLOODSHOT_GPU_INFO") != NULL)
             fprintf(stderr, "trace: merge f%u skipped (%s)\n",
                     (unsigned)frame->camera[BS_CAM_SAMPLE_TICK], skip);
     }
     bool temporal=frame->camera[BS_CAM_HISTORY_COUNT]>0;
     if (temporal && frame->camera[BS_CAM_DENOISE_PASSES]>0 && !bs_history_setup(&features,w,h,frame,err,cap))
-        return finish_trace(frame, false);
+        return finish_trace(frame, primary, false);
     if (!temporal) {
         bool ok = bs_trace_render_exposure(cb,frame,plate,backdrop,false,NULL,w,h,err,cap);
         if (ok && frame->viewerBatch) viewerCount = frame->viewerStart + (uint32_t)frame->camera[BS_CAM_SPP];
-        return finish_trace(frame, ok);
+        return finish_trace(frame, primary, ok);
     }
-    if (backdrop) return finish_trace(frame, error(err,cap,"temporal Scene3D needs a dome instead of a separate animated backdrop"));
-    return finish_trace(frame, bs_trace_render_history(cb, frame, plate, w, h, err, cap));
+    if (backdrop) return finish_trace(frame, primary, error(err,cap,"temporal Scene3D needs a dome instead of a separate animated backdrop"));
+    return finish_trace(frame, primary, bs_trace_render_history(cb, frame, plate, w, h, err, cap));
 }
 
 static uint32_t viewer_outline_paint(uint32_t draw_index, uint32_t w, uint32_t h,

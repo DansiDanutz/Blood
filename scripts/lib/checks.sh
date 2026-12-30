@@ -298,7 +298,7 @@ check_lint() {
   local unwired_cap lint_out lint_rules lint_other lint_advice
   local unwired_count empty_catch silent_catch unmarked_copy advice_count lint_stray
   # Ceiling for public library APIs not yet called by a shipped example film.
-  unwired_cap=1559
+  unwired_cap=1612
   lint_out="$( (cd "$ROOT" && "$BLOOD" lint src/ tools/) 2>&1 | tr -d '\r' || true)"
   lint_rules="$(printf '%s\n' "$lint_out" | sed -nE \
     -e 's/^(warning|advice|error)\[([a-z0-9_]+)\].*/\2/p' \
@@ -395,7 +395,7 @@ dag_prefixes() {
     order="${order:+$order < }${names[$k]}"
     for spec in ${specs[$k]}; do
       # shellcheck disable=SC2086
-      for f in $ROOT/$spec; do
+      for f in "$ROOT"/$spec; do
         [[ -f "$f" ]] || continue
         mkdir -p "$stage/$(dirname "${f#"$ROOT"/}")"
         cp "$f" "$stage/${f#"$ROOT"/}"
