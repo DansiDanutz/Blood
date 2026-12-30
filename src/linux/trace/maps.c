@@ -13,10 +13,13 @@
 #endif
 #include <windows.h>
 #include <wincodec.h>
+#include "../../win/png_check.h"
+#include "../../win/jpeg_check.h"
 #else
 #include <libavcodec/avcodec.h>
 #include <libswscale/swscale.h>
 #include <png.h>
+#include <setjmp.h>
 #endif
 static void drop(Mips *p) {
   for (unsigned j=0;j<p->levels;j++) {
@@ -86,7 +89,8 @@ const char *pt_maps(Maps **slot,const uint32_t *p,uint32_t n) {
     if (!m->bytes || !m->images) { dispose(m); return "Scene3D image bank allocation failed"; }
     memcpy(m->bytes,p,4ull*n);
     for (uint64_t i=0;i<n;) {
-      m->images[m->used++].record=m->bytes+i;
+      unsigned idx=m->used++;
+      m->images[idx].record=m->bytes+i;
       uint32_t raw=p[i];
       bool wide=(raw&BS_MAP_WIDE_FLAGS)!=0, r16=(raw&BS_MAP_R16_BIT)!=0, vol3d=(raw&BS_MAP_VOL3D_BIT)!=0;
       uint64_t w=raw&~(uint32_t)BS_MAP_FLAGS_MASK,h=p[i+1];
@@ -96,16 +100,29 @@ const char *pt_maps(Maps **slot,const uint32_t *p,uint32_t n) {
         uint64_t vx=w*(h&BS_VOL3D_HEIGHT_MASK)*((h>>BS_VOL3D_DEPTH_SHIFT)&BS_VOL3D_DEPTH_MASK);
         step=(h&BS_VOL3D_F16_BIT) ? 2*vx : vx;
       } else step=wide ? 2*w*h : r16 ? (w*h+1)/2 : w*h;
+      // Preserve decoded mip chains (and their stamps) for byte-identical
+      // records at the same slot across Geometry3D rewind/replace.
+      if (old && idx<old->used) {
+        const uint32_t *orec=old->images[idx].record;
+        const uint32_t *oend=idx+1<old->used ? old->images[idx+1].record : old->bytes+old->n;
+        if ((uint64_t)(oend-orec)==2+step && !memcmp(orec,p+i,4ull*(2+step))) {
+          m->images[idx].role[0]=old->images[idx].role[0];
+          m->images[idx].role[1]=old->images[idx].role[1];
+          old->images[idx].role[0]=old->images[idx].role[1]=(Mips){0};
+          if (old->dome.source==(int)(idx+1)) { m->dome=old->dome; old->dome=(Dome){0}; }
+        }
+      }
       i+=2+step;
     }
   }
+  if (old && old->dome.source<0) { m->dome=old->dome; old->dome=(Dome){0}; }
   m->n=n;
   m->version=old ? old->version+1 : 1;
+  m->next_stamp=old ? old->next_stamp : 0;
   dispose(old);
   *slot=m;
   return NULL;
 }
-#ifdef _WIN32
 static bool png_complete(const uint8_t *d,size_t n) {
   if (n<20) return false;
   for (size_t pos=8;pos+12<=n;) {
@@ -117,6 +134,7 @@ static bool png_complete(const uint8_t *d,size_t n) {
   }
   return false;
 }
+#ifdef _WIN32
 static void com_release(void *p) {
   if (p) ((IUnknown *)p)->lpVtbl->Release((IUnknown *)p);
 }
@@ -127,7 +145,11 @@ static uint32_t *decode_view(const uint8_t *data,int len,unsigned *w,unsigned *h
   bool is_png=len>=8 && !memcmp(data,png_sig,8);
   bool is_jpeg=!is_png && len>=3 && data[0]==255 && data[1]==216 && data[2]==255;
   if (!is_png && !is_jpeg) return NULL;
-  if (is_png && !png_complete(data,(size_t)len)) return NULL;
+  if (is_png && (!png_complete(data,(size_t)len) ||
+                 !bs_png_valid(data,(size_t)len,BS_MAP_MAX_DIM,BS_MAP_MAX_TEXELS)))
+    return NULL;
+  if (is_jpeg && !bs_jpeg_valid(data,(size_t)len,BS_MAP_MAX_DIM,BS_MAP_MAX_TEXELS))
+    return NULL;
   HRESULT co=CoInitializeEx(NULL,COINIT_MULTITHREADED);
   bool uninit=SUCCEEDED(co);
   if (FAILED(co) && co!=RPC_E_CHANGED_MODE) return NULL;
@@ -172,18 +194,87 @@ done:
   return pixels;
 }
 #else
-static uint32_t *decode_view(const uint8_t *data,int len,unsigned *w,unsigned *h) {
-  if (len>=8 && !png_sig_cmp(data,0,8)) {
-    png_image img={.version=PNG_IMAGE_VERSION};
-    if (!png_image_begin_read_from_memory(&img,data,len)) return NULL;
-    img.format=PNG_FORMAT_RGBA;
-    *w=img.width; *h=img.height;
-    uint32_t *p=(*w && *h && *w<=BS_MAP_MAX_DIM && *h<=BS_MAP_MAX_DIM && (uint64_t)(*w)*(*h)<=BS_MAP_MAX_TEXELS)
-      ? malloc(PNG_IMAGE_SIZE(img)) : NULL;
-    if (p && !png_image_finish_read(&img,NULL,p,0,NULL)) { free(p); p=NULL; }
-    png_image_free(&img);
-    return p;
+typedef struct { const uint8_t *data; size_t len,pos; } PngMem;
+static void png_quiet_error(png_structp png,png_const_charp msg) {
+  (void)msg;
+  png_longjmp(png,1);
+}
+static void png_quiet_warn(png_structp png,png_const_charp msg) {
+  (void)png; (void)msg;
+}
+static void png_mem_read(png_structp png,png_bytep out,size_t n) {
+  PngMem *m=(PngMem *)png_get_io_ptr(png);
+  if (!m || n>m->len-m->pos) png_error(png,"truncated PNG");
+  memcpy(out,m->data+m->pos,n);
+  m->pos+=n;
+}
+// Decode an embedded PNG into raw straight-alpha RGBA8 without applying
+// gAMA/sRGB/cHRM/iCCP transforms or premultiplying alpha, matching macOS
+// material decoding (bind() applies sRGB transfer only for colour roles).
+static uint32_t *decode_png(const uint8_t *data,size_t len,unsigned *w,unsigned *h) {
+  if (!png_complete(data,len)) return NULL;
+  png_structp png=png_create_read_struct(PNG_LIBPNG_VER_STRING,NULL,png_quiet_error,png_quiet_warn);
+  if (!png) return NULL;
+  png_infop info=png_create_info_struct(png);
+  if (!info) { png_destroy_read_struct(&png,NULL,NULL); return NULL; }
+  uint32_t *volatile pixels=NULL;
+  png_bytep *volatile rows=NULL;
+  if (setjmp(png_jmpbuf(png))) {
+    free(rows);
+    free(pixels);
+    png_destroy_read_struct(&png,&info,NULL);
+    return NULL;
   }
+  PngMem mem={data,len,0};
+  png_set_read_fn(png,&mem,png_mem_read);
+  png_set_user_limits(png,BS_MAP_MAX_DIM,BS_MAP_MAX_DIM);
+  png_read_info(png,info);
+  png_uint_32 iw=0,ih=0;
+  int bit_depth=0,color_type=0;
+  if (!png_get_IHDR(png,info,&iw,&ih,&bit_depth,&color_type,NULL,NULL,NULL) ||
+      !iw || !ih || iw>BS_MAP_MAX_DIM || ih>BS_MAP_MAX_DIM ||
+      (uint64_t)iw*(uint64_t)ih>BS_MAP_MAX_TEXELS) {
+    png_destroy_read_struct(&png,&info,NULL);
+    return NULL;
+  }
+  if (bit_depth==16) png_set_scale_16(png);
+  if (color_type==PNG_COLOR_TYPE_PALETTE) png_set_palette_to_rgb(png);
+  if (color_type==PNG_COLOR_TYPE_GRAY && bit_depth<8) png_set_expand_gray_1_2_4_to_8(png);
+  bool has_trns=png_get_valid(png,info,PNG_INFO_tRNS)!=0;
+  if (has_trns) png_set_tRNS_to_alpha(png);
+  if (color_type==PNG_COLOR_TYPE_GRAY || color_type==PNG_COLOR_TYPE_GRAY_ALPHA)
+    png_set_gray_to_rgb(png);
+  if (!(color_type&PNG_COLOR_MASK_ALPHA) && !has_trns)
+    png_set_filler(png,0xffu,PNG_FILLER_AFTER);
+  (void)png_set_interlace_handling(png);
+  png_read_update_info(png,info);
+  size_t rowbytes=png_get_rowbytes(png,info);
+  if (png_get_channels(png,info)!=4 || png_get_bit_depth(png,info)!=8 ||
+      rowbytes!=(size_t)iw*4u || (size_t)ih>SIZE_MAX/rowbytes ||
+      (size_t)ih>SIZE_MAX/sizeof(png_bytep)) {
+    png_destroy_read_struct(&png,&info,NULL);
+    return NULL;
+  }
+  uint32_t *buf=malloc(rowbytes*(size_t)ih);
+  png_bytep *row_ptrs=buf ? malloc(sizeof(png_bytep)*(size_t)ih) : NULL;
+  pixels=buf;
+  rows=row_ptrs;
+  if (!buf || !row_ptrs) {
+    free(row_ptrs);
+    free(buf);
+    png_destroy_read_struct(&png,&info,NULL);
+    return NULL;
+  }
+  for (png_uint_32 y=0;y<ih;y++) row_ptrs[y]=(png_bytep)buf+(size_t)y*rowbytes;
+  png_read_image(png,row_ptrs);
+  png_read_end(png,NULL);
+  free(row_ptrs);
+  png_destroy_read_struct(&png,&info,NULL);
+  *w=iw; *h=ih;
+  return buf;
+}
+static uint32_t *decode_view(const uint8_t *data,int len,unsigned *w,unsigned *h) {
+  if (len>=8 && !png_sig_cmp(data,0,8)) return decode_png(data,(size_t)len,w,h);
   if (len<3 || data[0]!=255 || data[1]!=216 || data[2]!=255) return NULL;
   // libavcodec expects padding at the end of the bitstream. Never borrow the
   // following record as padding, even for an aligned JPEG buffer view.
@@ -396,6 +487,7 @@ static const char *bind(Maps *m,float ref,bool color,bool current) {
     reduce(from,to,w,h);
     w=nw; h=nh;
   }
+  p.stamp=++m->next_stamp;
   *dst=p;
   return NULL;
 }

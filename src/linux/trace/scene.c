@@ -18,12 +18,21 @@ static bool all_finite(const float *p,size_t n) {
 }
 static bool paint_valid(const float *paint,uint32_t n) {
   for (uint32_t j=0;j<n;j++) {
-    const float *p=paint+8*j;
+    const float *p=paint+8ull*j;
     if (!(p[0]>=0.f && p[0]<=1.f && p[1]>=0.f && p[1]<=1.f && p[2]>=0.f && p[2]<=1.f)) return false;
-    if (!(p[6]>=-1.f && p[6]<=1.f && p[7]>=-1.f && p[7]<=1.f)) return false;
+    if (!(p[6]>=-1.f && p[6]<=1.f && bs_paint_word7_valid(p[7]))) return false;
   }
   return true;
 }
+static _Thread_local uint64_t bvh_built, bvh_reused;
+#ifndef _WIN32
+uint64_t bloodshot_trace_bvh_stats(uint64_t *out, uint64_t len) {
+  if (!out || len < 2) return 0;
+  out[0] = bvh_built;
+  out[1] = bvh_reused;
+  return 1;
+}
+#endif
 static void clear(Bank *b) {
   if (b->meshes)
     for (size_t j=0;j<b->ns/4;j++)
@@ -33,6 +42,121 @@ static void clear(Bank *b) {
   free(b->indices);
   free(b->meshes);
 }
+static inline uint64_t mix64(uint64_t x) {
+  x ^= x >> 30;
+  x *= 0xbf58476d1ce4e5b9ull;
+  x ^= x >> 27;
+  x *= 0x94d049bb133111ebull;
+  return x ^ (x >> 31);
+}
+static inline uint32_t load_u32(const void *p) {
+  uint32_t u;
+  memcpy(&u, p, sizeof u);
+  return u;
+}
+// Cheap O(1) bucket key for reordered meshes. Every candidate is still
+// verified byte-for-byte in mesh_bytes_equal before its BVH is reused.
+static uint64_t mesh_sig(uint32_t count, uint32_t length, const float *v, const uint32_t *ix) {
+  uint64_t vw = 8ull * bank_vertices(count);
+  uint64_t h = mix64(((uint64_t)count << 32) | length);
+  if (vw) {
+    uint64_t p[4] = {0, vw / 3, (2 * vw) / 3, vw - 1};
+    for (unsigned k = 0; k < 4; k++) h = mix64(h ^ load_u32(v + p[k]));
+  }
+  if (length) {
+    uint32_t q[3] = {0, length / 2, length - 1};
+    for (unsigned k = 0; k < 3; k++) h = mix64(h ^ ix[q[k]]);
+  }
+  return h;
+}
+static bool mesh_bytes_equal(const Bank *old, uint32_t o, const float *nv_buf,
+                             const uint32_t *ni_buf, Span sp) {
+  const uint32_t *os = old->spans + 4ull * o;
+  if ((os[1] & GroomBit) || os[1] != sp.count || os[3] != sp.length) return false;
+  if (!old->meshes[o].tree.used || !old->meshes[o].tree.nodes) return false;
+  uint64_t vbytes = 32ull * bank_vertices(sp.count);
+  uint64_t ibytes = 4ull * sp.length;
+  return !memcmp(old->indices + os[2], ni_buf + sp.index, (size_t)ibytes) &&
+         !memcmp(old->vertices + 8ull * os[0], nv_buf + 8ull * sp.start, (size_t)vbytes);
+}
+// Match each range-checked non-groom mesh in `next` to at most one byte-identical
+// non-groom mesh in `old`, storing its index in `donor[m]` (or UINT32_MAX).
+// Mesh.tree (including Packed) and Mesh.flat are strictly mesh-local, so shifted
+// bank offsets reuse them verbatim; `old` stays untouched until commit.
+static bool match_reusable_meshes(const Bank *old, const Bank *next, uint32_t *donor) {
+  uint32_t old_n = old->ns / 4, new_n = next->ns / 4;
+  for (uint32_t m = 0; m < new_n; m++) donor[m] = UINT32_MAX;
+  uint8_t *claimed = calloc(old_n, 1);
+  if (!claimed) return false;
+  uint32_t unclaimed = 0;
+  for (uint32_t o = 0; o < old_n; o++) {
+    if (!(old->spans[4ull * o + 1] & GroomBit) &&
+        old->meshes[o].tree.used && old->meshes[o].tree.nodes)
+      unclaimed++;
+    else
+      claimed[o] = 1;
+  }
+  uint32_t misses = 0;
+  // Pass 1: same-slot fast path for topology changes anywhere in the bank.
+  for (uint32_t m = 0; m < new_n; m++) {
+    const uint32_t *ms = next->spans + 4ull * m;
+    if (ms[1] & GroomBit) continue;
+    Span sp = {ms[0], ms[1], ms[2], ms[3]};
+    if (m < old_n && !claimed[m] &&
+        mesh_bytes_equal(old, m, next->vertices, next->indices, sp)) {
+      donor[m] = m;
+      claimed[m] = 1;
+      unclaimed--;
+    } else {
+      misses++;
+    }
+  }
+  // Pass 2: sample-hashed lookup for inserted, removed, or reordered meshes.
+  if (misses && unclaimed) {
+    size_t cap = 16;
+    while (cap < (size_t)unclaimed * 2 && cap < (1u << 24)) cap <<= 1;
+    uint32_t *head = malloc(cap * sizeof(uint32_t));
+    uint32_t *link = malloc((size_t)old_n * sizeof(uint32_t));
+    if (!head || !link) { free(head); free(link); free(claimed); return false; }
+    memset(head, 0xff, cap * sizeof(uint32_t));
+    size_t mask = cap - 1;
+    for (uint32_t o = 0; o < old_n; o++) {
+      if (claimed[o]) continue;
+      const uint32_t *os = old->spans + 4ull * o;
+      size_t slot = (size_t)mesh_sig(os[1], os[3], old->vertices + 8ull * os[0],
+                                     old->indices + os[2]) & mask;
+      link[o] = head[slot];
+      head[slot] = o;
+    }
+    enum { MaxProbes = 32 };
+    for (uint32_t m = 0; m < new_n && unclaimed; m++) {
+      if (donor[m] != UINT32_MAX) continue;
+      const uint32_t *ms = next->spans + 4ull * m;
+      if (ms[1] & GroomBit) continue;
+      Span sp = {ms[0], ms[1], ms[2], ms[3]};
+      size_t slot = (size_t)mesh_sig(sp.count, sp.length, next->vertices + 8ull * sp.start,
+                                     next->indices + sp.index) & mask;
+      uint32_t *prev = &head[slot];
+      unsigned probes = 0;
+      while (*prev != UINT32_MAX && probes < MaxProbes) {
+        uint32_t o = *prev;
+        if (mesh_bytes_equal(old, o, next->vertices, next->indices, sp)) {
+          donor[m] = o;
+          *prev = link[o];
+          unclaimed--;
+          break;
+        }
+        prev = &link[o];
+        probes++;
+      }
+    }
+    free(head);
+    free(link);
+  }
+  free(claimed);
+  return true;
+}
+#include "dyn_patch.h"
 static const char *geometry(Bank *b,Input in,const Patch *pose) {
   if (!in.v || !in.i || !in.s || !in.nv || !in.ni || !in.ns || in.nv%8 || in.ns%4 ||
       in.nv>UINT32_MAX || in.ni>UINT32_MAX || in.ns>UINT32_MAX)
@@ -41,34 +165,54 @@ static const char *geometry(Bank *b,Input in,const Patch *pose) {
   const uint32_t *s=in.s;
   uint64_t cut=8ull*s[ns-4];
   if (cut>=nv) return "invalid Scene3D final mesh";
-  const float *tail=pose ? pose->data : in.v+cut;
-  bool disjoint=8ull*bank_vertices(s[ns-3])==nv-cut;
-  if (pose) {
-    if ((s[ns-3]&(MotionBit|PaintBit|GroomBit)) || !tail || last!=pose->mesh ||
-        pose->n!=nv-cut || !disjoint)
-      return "sampled pose must replace the entire final mesh";
-    if (pose->n>8ull*BS_DYN_MESH_MAX_VERTS || s[ns-1]>BS_DYN_MESH_MAX_INDICES)
-      return "sampled pose exceeds vertex or triangle limit";
-  }
-  bool same=b->nv==nv && b->ni==ni && b->ns==ns && !memcmp(b->spans,s,4ull*ns) &&
-            !memcmp(b->indices,in.i,4ull*ni) && !memcmp(b->vertices,in.v,4*cut);
-  if (disjoint) for (size_t k=0;k<ns-4;k+=4) {
-    uint64_t count=bank_vertices(s[k+1]);
-    if (s[k]+count>cut/8) disjoint=false;
-  }
-  if (pose && !disjoint) return "overlapping Scene3D sampled mesh";
-  if (same && !memcmp(b->vertices+cut,tail,4*(nv-cut))) return NULL;
-  if ((!same && !all_finite(in.v,cut)) || !all_finite(tail,nv-cut)) return "non-finite Scene3D vertex";
-  if (same && disjoint && !(s[ns-3]&GroomBit)) {
-    if ((s[ns-3]&PaintBit) && !paint_valid(tail+8*pose_vertices(s[ns-3]),s[ns-3]&CountMask))
-      return "Scene3D paint outside [0,1]";
-    Mesh m={.span=b->meshes[last].span};
-    if (!pt_mesh(&m,tail,in.i)) return "cannot rebuild Scene3D pose";
-    pt_free_tree(&b->meshes[last].tree);
-    b->meshes[last]=m;
-    memcpy(b->vertices+cut,tail,4*(nv-cut));
-    b->version++;
-    return NULL;
+  bool multi=pose && pose->mesh==PatchMultiTag;
+  PatchRec recs[BS_DYN_MESH_MAX_PER_FRAME];
+  uint32_t nrec=0;
+  const float *tail=NULL;
+  if (multi) {
+    if (8ull*bank_vertices(s[ns-3])>nv-cut) return "invalid Scene3D final mesh";
+    const char *perr=parse_multi_patch(pose,s,ns,nv,recs,&nrec);
+    if (perr) return perr;
+    bool contiguous=false;
+    if ((perr=multi_patch_layout(s,ns,nv,recs,nrec,&contiguous))) return perr;
+    bool same_layout=b->meshes && b->nv==nv && b->ni==ni && b->ns==ns &&
+                     !memcmp(b->spans,s,4ull*ns) && !memcmp(b->indices,in.i,4ull*ni);
+    if (same_layout && contiguous) {
+      bool handled=false;
+      perr=update_multi_in_place(b,in,recs,nrec,&handled);
+      if (perr || handled) return perr;
+    }
+  } else {
+    tail=pose ? pose->data : in.v+cut;
+    bool disjoint=8ull*bank_vertices(s[ns-3])==nv-cut;
+    if (pose) {
+      if ((s[ns-3]&(MotionBit|PaintBit|GroomBit)) || !tail || last!=pose->mesh ||
+          pose->n!=nv-cut || !disjoint)
+        return "sampled pose must replace the entire final mesh";
+      if (pose->n>8ull*BS_DYN_MESH_MAX_VERTS || s[ns-1]>BS_DYN_MESH_MAX_INDICES)
+        return "sampled pose exceeds vertex or triangle limit";
+    }
+    bool same=b->nv==nv && b->ni==ni && b->ns==ns && !memcmp(b->spans,s,4ull*ns) &&
+              !memcmp(b->indices,in.i,4ull*ni) && !memcmp(b->vertices,in.v,4*cut);
+    if (disjoint) for (size_t k=0;k<ns-4;k+=4) {
+      uint64_t count=bank_vertices(s[k+1]);
+      if (s[k]+count>cut/8) disjoint=false;
+    }
+    if (pose && !disjoint) return "overlapping Scene3D sampled mesh";
+    if (same && !memcmp(b->vertices+cut,tail,4*(nv-cut))) return NULL;
+    if ((!same && !all_finite(in.v,cut)) || !all_finite(tail,nv-cut)) return "non-finite Scene3D vertex";
+    if (same && disjoint && !(s[ns-3]&GroomBit)) {
+      if ((s[ns-3]&PaintBit) && !paint_valid(tail+8*pose_vertices(s[ns-3]),s[ns-3]&CountMask))
+        return "Scene3D paint outside [0,1]";
+      Mesh m={.span=b->meshes[last].span};
+      if (!pt_mesh(&m,tail,in.i)) return "cannot rebuild Scene3D pose";
+      pt_free_tree(&b->meshes[last].tree);
+      b->meshes[last]=m;
+      memcpy(b->vertices+cut,tail,4*(nv-cut));
+      b->version++;
+      bvh_built++;
+      return NULL;
+    }
   }
   Bank next={.nv=nv,.packed_nv=nv,.ni=ni,.ns=ns,.version=b->version+1,.prefix=b->version+1};
   next.vertices=malloc(nv*4ull);
@@ -76,8 +220,15 @@ static const char *geometry(Bank *b,Input in,const Patch *pose) {
   next.spans=malloc(ns*4ull);
   next.meshes=calloc(ns/4,sizeof(Mesh));
   if (!next.vertices || !next.indices || !next.spans || !next.meshes) goto oom;
-  memcpy(next.vertices,in.v,4*cut);
-  memcpy(next.vertices+cut,tail,4*(nv-cut));
+  if (multi) {
+    memcpy(next.vertices,in.v,nv*4ull);
+    for (uint32_t r=0;r<nrec;r++)
+      memcpy(next.vertices+8ull*s[4ull*recs[r].mesh],recs[r].data,4ull*recs[r].words);
+    if (!all_finite(next.vertices,nv)) { clear(&next); return "non-finite Scene3D vertex"; }
+  } else {
+    memcpy(next.vertices,in.v,4*cut);
+    memcpy(next.vertices+cut,tail,4*(nv-cut));
+  }
   memcpy(next.indices,in.i,ni*4ull);
   memcpy(next.spans,in.s,ns*4ull);
   for (size_t k=0;k<ns;k+=4) {
@@ -86,7 +237,7 @@ static const char *geometry(Bank *b,Input in,const Patch *pose) {
     next.deform|=pair;
     if (s[k+1]&GroomBit) {
       if (pair || (s[k+1]&PaintBit) || s[k]+(uint64_t)n>nv/8 || s[k+2]+(uint64_t)s[k+3]>ni ||
-          !pt_groom_valid(next.vertices+8*s[k],n,s[k+3])) {
+          !pt_groom_valid(next.vertices+8ull*s[k],n,s[k+3])) {
         clear(&next); return "invalid Scene3D hair guide tape";
       }
       next.grooms=true;
@@ -96,16 +247,43 @@ static const char *geometry(Bank *b,Input in,const Patch *pose) {
         s[k+2]+(uint64_t)s[k+3]>ni) {
       clear(&next); return "invalid Scene3D triangle range";
     }
-    for (size_t j=s[k+2];j<s[k+2]+(size_t)s[k+3];j++) if (in.i[j]>=n) {
-      clear(&next); return "Scene3D index outside mesh";
-    }
-    if ((s[k+1]&PaintBit) && !paint_valid(next.vertices+8*(s[k]+pose_vertices(s[k+1])),n)) {
-      clear(&next); return "Scene3D paint outside [0,1]";
-    }
-    Mesh *m=next.meshes+k/4;
-    m->span=(Span){s[k],s[k+1],s[k+2],s[k+3]};
-    if (!pt_mesh(m,next.vertices+8*s[k],in.i)) goto oom;
+    next.meshes[k/4].span=(Span){s[k],s[k+1],s[k+2],s[k+3]};
   }
+  uint32_t new_n=ns/4;
+  uint32_t *donor=NULL;
+  if (b->meshes && b->ns) {
+    donor=malloc((size_t)new_n*sizeof(uint32_t));
+    if (!donor || !match_reusable_meshes(b,&next,donor)) { free(donor); goto oom; }
+  }
+  uint64_t built_now=0,reused_now=0;
+  for (uint32_t m=0;m<new_n;m++) {
+    const uint32_t *ms=s+4ull*m;
+    if (ms[1]&GroomBit) continue;
+    if (donor && donor[m]!=UINT32_MAX) { reused_now++; continue; }
+    uint32_t n=ms[1]&CountMask;
+    for (size_t j=ms[2];j<ms[2]+(size_t)ms[3];j++) if (in.i[j]>=n) {
+      free(donor); clear(&next); return "Scene3D index outside mesh";
+    }
+    if ((ms[1]&PaintBit) && !paint_valid(next.vertices+8ull*(ms[0]+pose_vertices(ms[1])),n)) {
+      free(donor); clear(&next); return "Scene3D paint outside [0,1]";
+    }
+    if (!pt_mesh(next.meshes+m,next.vertices+8ull*ms[0],in.i)) {
+      free(donor); goto oom;
+    }
+    built_now++;
+  }
+  if (donor) {
+    for (uint32_t m=0;m<new_n;m++) {
+      uint32_t o=donor[m];
+      if (o==UINT32_MAX) continue;
+      next.meshes[m].tree=b->meshes[o].tree;
+      next.meshes[m].flat=b->meshes[o].flat;
+      b->meshes[o].tree=(Tree){0};
+    }
+    free(donor);
+  }
+  bvh_built+=built_now;
+  bvh_reused+=reused_now;
   clear(b);
   *b=next;
   return NULL;
@@ -164,7 +342,9 @@ const char *pt_prepare(Scene *s,Input in,const Patch *pose,unsigned control) {
   unsigned stride=in.np/records;
   if (in.np%records || stride<CameraWords+DrawWords || (stride-CameraWords)%DrawWords)
     return "inconsistent Scene3D exposure sizes";
-  if (pose && (p[BS_CAM_HISTORY_COUNT] || p[BS_CAM_CLOSE_TAN_HALF_FOV] || p[BS_CAM_HISTORY_EXTRA]))
+  bool multi_pose=pose && pose->mesh==PatchMultiTag;
+  if (pose && (pose->mesh==PatchWindowTag || p[BS_CAM_HISTORY_COUNT] || p[BS_CAM_HISTORY_EXTRA] ||
+               (!multi_pose && p[BS_CAM_CLOSE_TAN_HALF_FOV])))
     return "sampled mesh needs a single spatial pose";
   const char *err=geometry(&s->bank,in,pose);
   if (err) return err;
@@ -187,7 +367,7 @@ const char *pt_prepare(Scene *s,Input in,const Patch *pose,unsigned control) {
         if (c[BS_CAM_HISTORY_COUNT] || c[BS_CAM_DI_CANDIDATES] || p[BS_CAM_HISTORY_EXTRA])
           return "grooms require spatial paths without guide reuse";
       }
-      if (pose && q[BS_DRAW_MOTION_SLOT]) return "cannot combine sampled and moving poses";
+      if (pose && !multi_pose && q[BS_DRAW_MOTION_SLOT]) return "cannot combine sampled and moving poses";
       Material m;
       memcpy(&m,q,sizeof m);
       Material mv=m;
@@ -369,7 +549,7 @@ const char *pt_world(World *w,Scene *s,const float *c) {
     w->panes|=kind==BS_DRAW_PANE || kind==BS_DRAW_OPTICAL_SHELL ||
               (kind==BS_DRAW_INSTANCE && ((uint32_t)m->origin.w&BS_DRAW_TRANSPARENT_SHADOWS_BIT)) ||
               (o->ext && (o->ext->sheer&BS_MAT_EXT_SHEER_COVER_MASK)!=0u);
-    w->dispersion|=m->optic.z>0;
+    w->dispersion|=m->medium.w>1.f && m->optic.z>0.f;
     if (kind>0 && peak(m->emit.xyz)>0) {
       o->area=norm(cross(m->x.xyz,m->y.xyz))*(kind==BS_DRAW_STAR ? PI : 1);
       float pmf=(float)sqrt((double)o->area*peak(m->emit.xyz));

@@ -306,6 +306,7 @@ priv struct FrameSlot {
     f: u64 = 0
     t_ns: u64 = 0
     dropped: u64 = 0
+    has_3d: bool = false
 }
 
 /// Reusable scratch buffers and accumulated visual findings across a `verify_frames` pass.
@@ -325,7 +326,7 @@ priv fn scene_declares_font(fonts: [FontSpec], slot: u8) -> bool {
 
 /// Flags each distinct visible custom face slot (`>= ui.FACE_USER`) absent from `Scene.fonts`.
 /// `register_font_file` only populates `TextHost` metrics; the renderer binds fonts solely from
-/// `Scene.fonts`, so an omitted slot silently falls back to the system font.
+/// `Scene.fonts`, so capture fails closed with `ErrorKind.Host` when a visible slot is omitted.
 priv fn check_missing_scene_fonts(
     f: u64,
     fb: ui.engine.FrameBuffers,
@@ -346,7 +347,7 @@ priv fn check_missing_scene_fonts(
         if defects.has_room() {
             note_defect_at(
                 mut defects, f, av.key_of_run(ri), ExtraRule.MissingSceneFont, run_rect(tr),
-                "custom face slot ${tr.face} is drawn but missing from Scene.fonts (renderer falls back to system font)",
+                "custom face slot ${tr.face} is drawn but missing from Scene.fonts (capture fails closed without a matching FontSpec)",
             )
         }
     }
@@ -375,6 +376,11 @@ priv fn audit_scene_frame<Rig: Painter, T: ui.engine.TextSystem>(
         frame: slot.f, dropped_shapes: slot.dropped, theme, config: cfg.clone(),
     }
     audit_evaluated_frame(slot.fb, slot.slab.v.decl.bytes, text, options, mut st.audit)
+    if st.audit.view.layered {
+        check_display_text(slot.f, st.audit.view.fb, st.audit.view, st.stage, theme, cfg, st.audit.audit_config, mut st.audit.tally, mut st.audit.defects)
+    } else {
+        check_display_text(slot.f, slot.fb, st.audit.view, st.stage, theme, cfg, st.audit.audit_config, mut st.audit.tally, mut st.audit.defects)
+    }
     if st.stage.layered_tri_limit is .Some(limit) && !st.stage.layers.is_empty() {
         check_layered_gpu_budget(slot.f, slot.fb, st.stage, limit, mut st.audit.tally, mut st.audit.defects)
     } else {

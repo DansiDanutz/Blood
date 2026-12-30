@@ -57,17 +57,18 @@ float3 pane_dust(World scene,device const Object *objects,device const MapBank &
     for (uint j=0;j<uint(cam.limits.y);++j) {
         device const Object &lamp=objects[j];
         if (lamp.lamp.x<=0 || lamp.finish.w==4 || lamp.finish.w==6) continue;
-        float3 point=lamp.origin.xyz+(xy.x-.5f)*lamp.x.xyz+(xy.y-.5f)*lamp.y.xyz;
+        bool isPoint=lamp.finish.w==8;
+        float3 point=isPoint ? lamp.origin.xyz : lamp.origin.xyz+(xy.x-.5f)*lamp.x.xyz+(xy.y-.5f)*lamp.y.xyz;
         float3 start=dot(point-p,n)>0 ? ray_origin(p,n) : ray_origin(p-thick*n,-n);
         float3 delta=point-start;
         float dd=dot(delta,delta);
         if (dd<=1e-9f) continue;
         float invDist=rsqrt(dd);
         float3 l=delta*invDist;
-        float omega=min(2*pi,abs(dot(lamp.z.xyz,l))*lamp.nx.w/dd);
-        float3 light=emitted(lamp,point,-l,bank,width*invDist);
-        if (peak(light)<=0) continue;
-        sum+=visibility(scene,objects,bank,start,l,dd*invDist,time,0,lamp_ignore(lamp))*light*(omega*lamp.lamp.x);
+        float3 flux=isPoint ? point_flux(lamp,-l,dd,bank)
+                            : emitted(lamp,point,-l,bank,width*invDist)*min(2*pi,abs(dot(lamp.z.xyz,l))*lamp.nx.w/dd);
+        if (peak(flux)<=0) continue;
+        sum+=visibility(scene,objects,bank,start,l,dd*invDist,time,0,lamp_ignore(lamp))*flux*lamp.lamp.x;
     }
     return sum*(.25f/pi);
 }
@@ -120,6 +121,13 @@ struct AeMemo {
     bool clip, valid;
 };
 
+#if !BS_SURFACE_ONLY
+inline bool ae_memo_eligible(constant AetherUni &au) {
+    return au.micro.z > 0.f ||
+           (int(au.mode.x + 0.5f) == 2 && (uint(au.mode.y) & (32u | 64u | 256u)) == 32u &&
+            au.ext.look0.x > 0.5f);
+}
+#endif
 inline bool ae36_near(float3 o, float3 d, float t, float angle) {
     float3 delta = o + t*d;
     return dot(delta,delta) <= sq(angle*t);
@@ -184,7 +192,8 @@ void pass_panes(World scene,device const Object *objects,TieTable order,thread r
                 thread AeMemo *memo = nullptr,thread float3 *eyeVolume = nullptr,
                 thread float *transmission = nullptr,
                 constant TraceExtra *fogExtra = nullptr,float fogDist = 0.f,float fogOp = 0.f,
-                texture2d<half,access::sample> env = {},device const float *cdf = nullptr) {
+                texture2d<half,access::sample> env = {},device const float *cdf = nullptr,
+                thread float *volTr = nullptr) {
     float walked=0;
     [[unroll(1)]] for (uint i=0;i<32;++i) {
         float end=hit.instance_id==~0u ? INFINITY : hit.distance;
@@ -208,12 +217,21 @@ void pass_panes(World scene,device const Object *objects,TieTable order,thread r
         CryoRay q = {};
         if (has_cryo && scatter) q=cryo_ray(cold,r,end,pitch,width+walked*pitch);
         if (thermal || q.mask) {
+            float preVol = (volTr && !depth) ? lum(weight) : 0.f;
             float u=nested(net.c,seed+0x882du+i*5963u,s).w;
             uint vseed = seed ^ (s * 0x85ebca6bu) ^ (i * 0x27d4eb2fu) ^ 0x517cc1b7u;
             // A whole-steam memo cannot represent the order or attenuated
             // sources along a cold chord. Misses still take the original path.
-            if (!q.mask && !depth && !i && memo!=nullptr && volHit!=nullptr && (uint(aether.mode.y)&64u)==0u && plume_count(bank)<=1u && aether.micro.z>0.f && !atPane) {
-                float2 chord = air_chord(cam,r.origin,r.direction,INFINITY);
+            if (!q.mask && !depth && !i && memo!=nullptr && volHit!=nullptr && (uint(aether.mode.y)&64u)==0u && plume_count(bank)<=1u && ae_memo_eligible(aether) && !atPane) {
+                float2 chord;
+                if (plume_count(bank) == 1u) {
+                    device const PlumeGpuDesc &pd0 = plume_table(bank)->slot[0];
+                    chord = pd0.activeCenter.w > 0.5f
+                        ? ae_box_chord(pd0.center.xyz, pd0.extent.xyz, r.origin, r.direction, INFINITY)
+                        : float2(0.f);
+                } else {
+                    chord = air_chord(cam, r.origin, r.direction, INFINITY);
+                }
                 float stop = min(end,chord.y);
                 if (stop>chord.x) {
                     bool clip = end<chord.y;
@@ -232,14 +250,19 @@ void pass_panes(World scene,device const Object *objects,TieTable order,thread r
                     }
                 }
             } else if (!depth || pdf==0) {
-                thermal_segment(scene,objects,bank,q,hot,soot,sootDir,majorant,r5Ord,r5Lut,aether,cam,r,end,time,u,vseed,
-                                weight,volume,mx,pitch,(!depth && !i) ? volHit : nullptr);
+                if (has_thermal && plume_count(bank) > 1u)
+                    thermal_segment_multi(scene,objects,bank,q,hot,soot,sootDir,aether,cam,r,end,time,u,vseed,
+                                          weight,volume,pitch,(!depth && !i) ? volHit : nullptr,mx.lut,depth>0u);
+                else
+                    thermal_segment(scene,objects,bank,q,hot,soot,sootDir,majorant,r5Ord,r5Lut,aether,cam,r,end,time,u,vseed,
+                                    weight,volume,mx,pitch,(!depth && !i) ? volHit : nullptr,depth>0u);
             } else if (any(mirrorShare>0)) {
                 float3 reflected=0;
                 thermal_segment(scene,objects,bank,q,hot,soot,sootDir,majorant,r5Ord,r5Lut,aether,cam,r,end,time,u,vseed,
-                                weight,reflected,mx,pitch);
+                                weight,reflected,mx,pitch,nullptr,true);
                 volume+=mirrorShare*reflected;
-            } else weight*=thermal_shadow_all(bank,hot,cam,r.origin,r.direction,end,time,u);
+            } else weight*=thermal_shadow_all(bank,hot,cam,r.origin,r.direction,end,time,u,nullptr,0u,false,aether.ext.look1.w);
+            if (preVol > 1.e-8f) { float postVol = lum(weight); if (postVol < preVol) *volTr *= saturate(postVol / preVol); }
         }
         if (has_cryo && !scatter) weight*=exp(-cryo_tau(cold,r.origin,r.direction,end));
 #endif
