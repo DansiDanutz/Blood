@@ -490,7 +490,8 @@ Defects are caught at the cheapest layer that can see them:
 `./scripts/bloodshot check` runs the repository gate in order:
 
 1. **Examples layout:** every film sits in a recognized `src/examples/` folder with a unique
-   short name (currently `src/examples/flagship/celadon.blood` and `src/examples/flagship/copper_relay.blood`).
+   short name (currently `src/examples/flagship/celadon.blood`, `src/examples/flagship/copper_relay.blood` and
+   `src/examples/flagship/pulse/main.blood`).
 2. **Load and type-check** the workspace (`blood load .`, `blood check src/`, and `blood check tools/`).
 3. **Batch docs parity:** every `src/package.blood` batch entry is named in this file.
 4. **DAG:** zero backward edges across batches, tests included.

@@ -1,0 +1,107 @@
+/// The heartbeat every department reads: picture, camera, type and score.
+/// 75 BPM. Each beat is a strong stroke, then a weaker one 0.26 s later.
+namespace bloodshot.pulse
+
+priv const BPM: f64 = 75.0
+priv const BEATS: u64 = 30
+/// The drop leaves the needle, then lands on beat 5.
+priv const RELEASE_S: f32 = 3.24
+priv const IMPACT_S: f32 = 4.0
+/// Picture cuts, in beats.
+priv const WIDE_BEAT: u64 = 6
+priv const FLIGHT_BEAT: u64 = 11
+priv const CRANE_BEAT: u64 = 17
+priv const REST_BEAT: u64 = 25
+/// Columns per second the wave travels away from the center.
+priv const WAVE_SPEED: f32 = 10.5
+priv const ECHO_S: f32 = 0.26
+
+@derive(Copy)
+priv struct Stroke {
+    at_s: f32
+    power: f32
+}
+
+priv const STROKES: [Stroke; 17] = [
+    Stroke { at_s: 4.0, power: 1.0 }
+    Stroke { at_s: 5.6, power: 0.72 }
+    Stroke { at_s: 7.2, power: 0.86 }
+    Stroke { at_s: 8.8, power: 0.90 }
+    Stroke { at_s: 10.4, power: 0.94 }
+    Stroke { at_s: 11.2, power: 0.80 }
+    Stroke { at_s: 12.0, power: 0.96 }
+    Stroke { at_s: 12.8, power: 0.86 }
+    Stroke { at_s: 13.6, power: 0.90 }
+    Stroke { at_s: 14.4, power: 0.80 }
+    Stroke { at_s: 15.2, power: 0.84 }
+    Stroke { at_s: 16.0, power: 0.92 }
+    Stroke { at_s: 16.8, power: 1.0 }
+    Stroke { at_s: 17.6, power: 1.0 }
+    Stroke { at_s: 18.4, power: 1.0 }
+    Stroke { at_s: 19.2, power: 1.0 }
+    Stroke { at_s: 20.0, power: 0.92 }
+]
+
+/// The slowing pulse under the title.
+priv const LAST_STROKES: [Stroke; 3] = [
+    Stroke { at_s: 20.0, power: 0.92 }
+    Stroke { at_s: 21.2, power: 0.74 }
+    Stroke { at_s: 22.6, power: 0.52 }
+]
+
+priv fn clock() -> bloodshot.BeatGrid { bloodshot.BeatGrid.new(BPM) }
+
+/// A quick rise and a soft fall. Reads as light, peaks near 1.
+priv fn swell(age: f32, fall: f32) -> f32 {
+    if age <= 0.0 { return 0.0 }
+    1.18 * (1.0 - std.f32.exp(-age / 0.045)) * std.f32.exp(-age / fall)
+}
+
+/// A damped push: up hard, a shallow dip, then still.
+priv fn push(age: f32) -> f32 {
+    if age <= 0.0 { return 0.0 }
+    1.45 * std.f32.exp(-age / 0.30) * std.f32.sin(std.f32.TAU * age / 0.86)
+}
+
+/// Light left by every stroke that has reached a point `delay` seconds from the center.
+priv fn light_at(t: f32, delay: f32, fall: f32) -> f32 {
+    let sum: f32 = 0.0
+    for s in STROKES {
+        let age = t - s.at_s - delay
+        if age > 0.0 && age < 2.4 {
+            sum += s.power * (swell(age, fall) + 0.30 * swell(age - ECHO_S, fall))
+        }
+    }
+    sum
+}
+
+/// Travel left by every stroke that has reached a point `delay` seconds from the center.
+priv fn push_at(t: f32, delay: f32) -> f32 {
+    let sum: f32 = 0.0
+    for s in STROKES {
+        let age = t - s.at_s - delay
+        if age > 0.0 && age < 2.4 {
+            sum += s.power * (push(age) + 0.32 * push(age - ECHO_S))
+        }
+    }
+    sum
+}
+
+/// The title's own slowing pulse, at the center of the machine.
+priv fn last_light(t: f32) -> f32 {
+    let sum: f32 = 0.0
+    for s in LAST_STROKES {
+        sum += s.power * (swell(t - s.at_s, 0.34) + 0.34 * swell(t - s.at_s - ECHO_S, 0.34))
+    }
+    sum
+}
+
+priv fn shot_s(beat: u64) -> f32 { clock().beat_s(beat).to_f32() }
+
+priv fn between(t: f32, from: f32, to: f32) -> f32 { ui.clamp01((t - from) / (to - from)) }
+
+/// Hermite blend for light, height fields and other values that are not a camera move.
+priv fn blend(t: f32, from: f32, to: f32) -> f32 {
+    let u = between(t, from, to)
+    u * u * (3.0 - 2.0 * u)
+}
