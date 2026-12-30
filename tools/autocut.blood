@@ -1,0 +1,280 @@
+/// First cuts from raw footage: remove pauses, cut a montage to music, or build a storyboard.
+/// Writes an ordinary project file, so every cut stays editable with `bloodshot project`.
+namespace tools.autocut
+
+priv const USAGE: str =
+    "usage: autocut <pauses|montage|story> ... -o OUT.json [options]\n\n  pauses VIDEO...                 remove silence from talking footage\n    --min-pause-ms N              shortest silence to cut (default 500)\n    --pad-ms N                    silence to keep beside speech (default 120)\n    --silence-dbfs N              what counts as silence (default -40)\n    --words IN.json               transcript with word times, for one video\n    --drop um,uh                  also cut these words (needs --words)\n    --words-out OUT.json          transcript moved onto the new timeline\n\n  montage VIDEO... --music SONG   cut between clips on the music\n    --seconds N                   length (default: the song, at most 300)\n    --min-shot N, --max-shot N    shot length in seconds (default 0.8 and 3)\n\n  story STORY.json                build a movie from a list of scenes\n\nshared options: --rate FPS, --size WxH, --replace\n"
+
+priv const SCENE_SECONDS: f64 = 3.0
+priv const VOICE_TAIL_SECONDS: f64 = 0.4
+priv const TITLE_TRACK: u64 = 5
+priv const VOICE_TRACK: u64 = 20
+priv const MUSIC_TRACK: u64 = 21
+priv const MAX_MUSIC_SECONDS: f64 = 300.0
+
+/// What `project probe` says about one source.
+priv struct Source { path: str, seconds: f64, rate: str, width: u64, height: u64, video: bool, audio: bool, still: bool }
+
+/// Options shared by the three commands. `named` holds the rest as name and value.
+priv struct Options { inputs: Vec<str>, out: str, replace: bool, named: Vec<(str, str)> }
+
+priv fn option(o: Options, name: str) -> Option<str> {
+    for (k, v) in o.named { if k == name { return .Some(v.clone()) } }
+    .None
+}
+
+priv fn number(o: Options, name: str, fallback: f64) -> f64 fails { Refused } {
+    let .Some(text) = option(o, name) else { return fallback }
+    let n = std.num.parse_f64(text) catch { _ => fail refused("$name needs a number, not $text") }
+    if !std.f64.is_finite(n) { fail refused("$name needs a number, not $text") }
+    n
+}
+
+priv fn parse_options(args: [str], allowed: [str]) -> Options fails { Refused } {
+    let o = Options { inputs: [], out: "", replace: false, named: [] }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        i = i + 1
+        if a == "--replace" { o.replace = true; continue }
+        if !a.starts_with("-") { o.inputs.push(a.clone()); continue }
+        if i >= args.len() { fail refused("$a needs a value") }
+        let value = args[i].clone()
+        i = i + 1
+        if a == "-o" || a == "--out" { o.out = value; continue }
+        if !(a == "--rate" || a == "--size" || allowed.any({ x => x == a })) { fail refused("unknown option $a") }
+        o.named.push((a.clone(), value))
+    }
+    if o.out.len() == 0 { fail refused("add -o OUT.json") }
+    if o.inputs.len() == 0 { fail refused("no input files") }
+    o
+}
+
+// ── The project editor ─────────────────────────────────────────────────────────────────────────
+
+/// Runs one `project` command and returns its JSON.
+priv fn project(args: [str]) -> std.json.Value needs { std.sys.Process, std.sys.Env } fails { Refused } {
+    let cmd = std.sys.command(std.sys.Env.var("BLOODSHOT_PROJECT") ?? "target/project")
+    cmd.args = args.to_vec()
+    let text = try { std.sys.Process.run(cmd)?.stdout } catch {
+        std.sys.Nonzero { output } => if output.stdout.len() > 0 { output.stdout.clone() } else { output.stderr.clone() }
+        std.sys.IoError { path, .. } => fail refused("cannot run the project editor: $path")
+    }
+    let v = std.json.Value.parse(text) catch { _ => fail refused("project ${args[0]}: ${text.trim()}") }
+    if !flag(v, "ok") { fail refused("project ${args[0]}: ${string(v, "message", text)}") }
+    v
+}
+
+priv fn flag(v: std.json.Value, key: str) -> bool {
+    match v.get_view(key) { .Some(x) => x.as_bool() ?? false, .None => false }
+}
+priv fn string(v: std.json.Value, key: str, fallback: str) -> str {
+    match v.get_view(key) { .Some(x) => x.as_str() ?? fallback.clone(), .None => fallback.clone() }
+}
+priv fn real(v: std.json.Value, key: str, fallback: f64) -> f64 {
+    match v.get_view(key) { .Some(x) => x.as_f64() ?? fallback, .None => fallback }
+}
+priv fn whole(v: std.json.Value, key: str) -> u64 { std.f64.max(real(v, key, 0.0), 0.0).to_u64() }
+
+priv fn probe(paths: [str]) -> Vec<Source> needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Refused } {
+    let args: Vec<str> = ["probe"]
+    for p in paths {
+        let there = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
+        if !there { fail refused("no such file: $p") }
+        args.push(p.clone())
+    }
+    let v = project(args)?
+    let .Some(list) = v.get_view("sources") else { fail refused("probe returned no sources") }
+    let out: Vec<Source> = []
+    for i in 0..list.len() {
+        let .Some(s) = list.at_view(i) else { continue }
+        out.push(Source {
+            path: paths[i].clone()
+            seconds: std.num.parse_f64(string(s, "duration", "0")) catch { std.Malformed { .. } => fail refused("${paths[i]} has no length") }
+            rate: string(s, "rate", "0/1")
+            width: size_of(s, 0), height: size_of(s, 1)
+            video: flag(s, "video"), audio: flag(s, "audio"), still: flag(s, "still")
+        })
+    }
+    if out.len() != paths.len() { fail refused("probe skipped a file") }
+    out
+}
+
+/// Upright picture size, so phone video keeps its shape.
+priv fn size_of(s: std.json.Value, axis: u64) -> u64 {
+    let .Some(d) = s.get_view("display_size") else { return 0 }
+    match d.at_view(axis) { .Some(x) => x.as_u64() ?? 0, .None => 0 }
+}
+
+/// The canvas and clock of a new project.
+priv struct Canvas { rate_text: str, rate: Rate, width: u64, height: u64 }
+
+priv fn canvas(rate_text: str, size: str) -> Canvas fails { Refused } {
+    let parts = size.split("x")
+    if parts.len() != 2 { fail refused("size must look like 1920x1080, not $size") }
+    let width = std.num.parse_u64(parts[0]) catch { _ => fail refused("bad size: $size") }
+    let height = std.num.parse_u64(parts[1]) catch { _ => fail refused("bad size: $size") }
+    if width < 64 || height < 64 || width % 2 == 1 || height % 2 == 1 { fail refused("size needs even numbers from 64: $size") }
+    Canvas { rate: parse_rate(rate_text)?, rate_text: rate_text.clone(), width, height }
+}
+
+/// Uses the first video's rate and size unless the options say otherwise.
+priv fn canvas_for(o: Options, sources: [Source]) -> Canvas fails { Refused } {
+    let .Some(i) = sources.find_index({ s => s.video && !s.still }) else { fail refused("no video among the inputs") }
+    let s = sources[i]
+    let size = "${s.width / 2 * 2}x${s.height / 2 * 2}"
+    canvas(option(o, "--rate") ?? s.rate.clone(), option(o, "--size") ?? size)?
+}
+
+/// Creates the project with every source as `src1`, `src2` and so on, then applies `ops`.
+priv fn build(out: str, replace: bool, c: Canvas, media: [str], ops: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Refused } {
+    let exists = std.sys.Fs.exists(out) catch { std.sys.IoError { path, .. } => fail refused("cannot look at $path") }
+    if exists && !replace { fail refused("$out exists; add --replace") }
+    // Beside the result, because media paths are stored relative to the project file.
+    let base = "$out.base"
+    defer { std.sys.Fs.remove(base) ?? () }
+    let args: Vec<str> = ["init"]
+    for m in media { args.push(m.clone()) }
+    for a in ["--bin-only", "--rate", c.rate_text.clone(), "--size", "${c.width}x${c.height}", "--replace", "-o", base.clone()] { args.push(a.clone()) }
+    let _ = project(args)?
+    let list = "$out.ops"
+    defer { std.sys.Fs.remove(list) ?? () }
+    std.sys.write_text(list, "[${std.text.join(ops, ",\n")}]") catch { _ => fail refused("cannot write $list") }
+    let _ = project(["apply", base.clone(), "--ops", list.clone(), "--replace", "-o", out.clone()])?
+}
+
+/// One clip op. `rest` holds further JSON fields and starts with a comma when present.
+priv fn clip_op(id: str, src: str, track: u64, at: u64, first: u64, frames: u64, rest: str) -> str {
+    "{\"op\":\"add\",\"clip\":{\"id\":\"$id\",\"src\":\"$src\",\"track\":$track,\"at\":$at,\"in\":$first,\"duration\":$frames$rest}}"
+}
+
+priv fn time_text(frames: u64, c: Canvas) -> str { "${std.text.fmt_f64_fixed(seconds_of(frames, c.rate), 1)} s" }
+
+// ── Pauses ─────────────────────────────────────────────────────────────────────────────────────
+
+/// Silences of a whole file, read in windows the detector accepts.
+priv fn silences(path: str, total: u64, c: Canvas, dbfs: f64, min_ms: f64) -> Vec<Span> needs { std.sys.Process, std.sys.Env } fails { Refused } {
+    let window = frame_of(240.0, c.rate)
+    let out: Vec<Span> = []
+    let at: u64 = 0
+    while at < total {
+        let end = std.num.min<u64>(at + window, total)
+        let v = project(["landmarks", path.clone(), "--rate", c.rate_text.clone(), "--from", "f$at", "--to", "f$end",
+            "--silence-dbfs", "$dbfs", "--min-silence-ms", "${min_ms.to_u64()}"])?
+        if v.get_view("silences") is .Some(list) {
+            for i in 0..list.len() {
+                let .Some(s) = list.at_view(i) else { continue }
+                out.push(Span { start: whole(s, "start"), end: whole(s, "end") })
+            }
+        }
+        at = end
+    }
+    out
+}
+
+priv fn read_words(path: str) -> Transcript needs { std.sys.Fs } fails { Refused } {
+    let text = std.sys.Fs.read_text(path) catch { _ => fail refused("cannot read $path") }
+    std.json.decode<Transcript>(text) catch { _ => fail refused("$path must hold {\"words\":[{\"text\",\"start\",\"end\"}]}") }
+}
+
+priv fn run_pauses(args: [str]) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Refused } {
+    let o = parse_options(args, ["--min-pause-ms", "--pad-ms", "--silence-dbfs", "--words", "--drop", "--words-out"])?
+    let sources = probe(o.inputs)?
+    let c = canvas_for(o, sources)?
+    let min_ms = number(o, "--min-pause-ms", 500.0)?
+    let pad = frame_of(number(o, "--pad-ms", 120.0)? / 1000.0, c.rate)
+    let dbfs = number(o, "--silence-dbfs", -40.0)?
+    let words = match option(o, "--words") { .Some(p) => read_words(p)?, .None => Transcript { words: [] } }
+    let drop = match option(o, "--drop") { .Some(d) => [x.trim() for x in d.split(",") if x.trim().len() > 0], .None => [] }
+    if words.words.len() > 0 && sources.len() != 1 { fail refused("--words works with one video at a time") }
+    if words.words.len() == 0 && (drop.len() > 0 || option(o, "--words-out").is_some()) { fail refused("--drop and --words-out need --words") }
+    let ops: Vec<str> = []
+    let at: u64 = 0
+    let before: u64 = 0
+    let moved = Transcript { words: [] }
+    for i in 0..sources.len() {
+        let s = sources[i]
+        if !s.video || !s.audio { fail refused("${s.path} needs both picture and sound") }
+        let total = (s.seconds * c.rate.num.to_f64() / c.rate.den.to_f64() + 0.001).to_u64()
+        let quiet = silences(s.path, total, c, dbfs, min_ms)?
+        // A tenth of a second is shorter than any word.
+        let spans = kept(total, quiet, filler_spans(words.words, drop, c.rate), pad, std.num.max<u64>(frame_of(0.1, c.rate), 1))
+        if spans.len() == 0 { fail refused("${s.path} is silent below $dbfs dBFS; try a lower --silence-dbfs") }
+        for w in retimed(words.words, spans, at, c.rate) { moved.words.push(w.clone()) }
+        for k in 0..spans.len() {
+            let n = spans[k].end - spans[k].start
+            ops.push(clip_op("take${i + 1}.${k + 1}", "src${i + 1}", 0, at, spans[k].start, n, ",\"fit\":\"cover\""))
+            at = at + n
+        }
+        before = before + total
+    }
+    build(o.out, o.replace, c, o.inputs, ops)?
+    if option(o, "--words-out") is .Some(path) {
+        std.sys.write_text(path, std.json.encode(moved)) catch { _ => fail refused("cannot write $path") }
+    }
+    "${o.out}: ${time_text(before, c)} cut to ${time_text(at, c)} in ${ops.len()} pieces\n"
+}
+
+// ── Montage ────────────────────────────────────────────────────────────────────────────────────
+
+priv fn run_montage(args: [str]) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Refused } {
+    let o = parse_options(args, ["--music", "--seconds", "--min-shot", "--max-shot"])?
+    let .Some(music) = option(o, "--music") else { fail refused("montage needs --music SONG") }
+    let sources = probe(o.inputs)?
+    for s in sources { if !s.video || s.still { fail refused("${s.path} is not a video") } }
+    let c = canvas_for(o, sources)?
+    let song = probe([music.clone()])?
+    if !song[0].audio { fail refused("$music has no sound") }
+    let limit = std.f64.min(song[0].seconds, MAX_MUSIC_SECONDS)
+    let total = frame_of(std.f64.min(number(o, "--seconds", limit)?, limit) - 0.5 * c.rate.den.to_f64() / c.rate.num.to_f64(), c.rate)
+    let min_shot = std.num.max<u64>(frame_of(number(o, "--min-shot", 0.8)?, c.rate), 1)
+    let max_shot = frame_of(number(o, "--max-shot", 3.0)?, c.rate)
+    if max_shot < min_shot { fail refused("--max-shot is shorter than --min-shot") }
+    if total < min_shot { fail refused("the montage is shorter than one shot") }
+    let v = project(["landmarks", music.clone(), "--rate", c.rate_text.clone(), "--from", "0", "--to", "f$total", "--limit", "512"])?
+    let hits: Vec<Hit> = []
+    if v.get_view("cuts") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(h) = list.at_view(i) else { continue }
+            hits.push(Hit { frame: whole(h, "frame"), strength: real(h, "strength", 0.0) })
+        }
+    }
+    let cuts = montage_cuts(hits, total, min_shot, max_shot)
+    let lengths = [(s.seconds * c.rate.num.to_f64() / c.rate.den.to_f64() + 0.001).to_u64() for s in sources]
+    let shots = fill(cuts, lengths)?
+    let ops: Vec<str> = []
+    for i in 0..shots.len() {
+        let s = shots[i]
+        ops.push(clip_op("shot${i + 1}", "src${s.clip + 1}", 0, s.at, s.first, s.frames, ",\"fit\":\"cover\",\"audio\":false"))
+    }
+    let fade = std.num.min<u64>(frame_of(1.0, c.rate), total / 2)
+    let media = o.inputs.clone()
+    media.push(music)
+    ops.push(clip_op("music", "src${media.len()}", MUSIC_TRACK, 0, 0, total, ",\"video\":false,\"fade_out\":$fade"))
+    build(o.out, o.replace, c, media, ops)?
+    let on = cuts.count({ f => f > 0 && f < total && hits.any({ h => h.frame == f }) })
+    "${o.out}: ${time_text(total, c)}, ${shots.len()} shots, $on of ${cuts.len() - 2} cuts on the music\n"
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 0 || args[0] == "--help" || args[0] == "-h" {
+            std.sys.Stdio.write_out(USAGE) ?? ()
+            return if args.len() == 0 { 2u8 } else { 0u8 }
+        }
+        let rest = args.view_of()[1..args.len()]
+        try {
+            let text = match args[0] {
+                "pauses" => run_pauses(rest)?
+                "montage" => run_montage(rest)?
+                "story" => run_story(rest)?
+                _ => fail refused("unknown command ${args[0]}; see --help")
+            }
+            std.sys.Stdio.write_out(text) ?? ()
+            0u8
+        } catch {
+            Refused { detail } => { std.sys.Stdio.eprintln("autocut: $detail"); 1u8 }
+        }
+    }
+}

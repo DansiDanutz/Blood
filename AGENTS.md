@@ -9,7 +9,7 @@ scrubs live, and renders frame-exact 60 fps picture and sound.
 Layout: the engine (`src/` minus `src/examples/`), native platform hosts (`src/mac/`, `src/linux/`,
 `src/win/`), the films (`src/examples/`), and the repo's own commands and checks (`tools/`, `std` only; nested folders with their own `workspace.blood` stay standalone).
 
-- **Workflow:** Load the `bloodshot` skill or read [skills/bloodshot/SKILL.md](skills/bloodshot/SKILL.md).
+- **Workflow:** Load the `bloodshot` skill or read [skills/bloodshot/SKILL.md](skills/bloodshot/SKILL.md). For cutting recorded video, start with [blood-video-edit](skills/blood-video-edit/SKILL.md). For the language itself, use the official [blood](skills/blood/SKILL.md) skill, copied from the pinned compiler.
 - **Map:** [ARCHITECTURE.md](ARCHITECTURE.md) — read before moving code across folders or touching
   capture, a Metal pass, the mix, or the verifier.
 - **Style & glossary:** [docs/style.md](docs/style.md), [docs/GLOSSARY.md](docs/GLOSSARY.md), and [Blood's style guide](https://github.com/anomalyco/blood/blob/dev/docs/style.md).

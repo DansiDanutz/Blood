@@ -61,6 +61,8 @@ src/
 assets/                                fonts, recorded foley, images the films load
 docs/                                  setup, film workflows, style guide and glossary
 skills/bloodshot/                      agent guide, references, and editable example films
+skills/blood/                          official language skill, copied from the pinned compiler
+skills/blood-*/                        short guides: video editing by task, automation and repo work
 tools/frames/                          standalone movie frame and contact-sheet extractor
 scripts/bloodshot                      the CLI for everything above (`./scripts/bloodshot help`)
 tools/bench_render.blood, perf/        render-speed benchmark harness and its log

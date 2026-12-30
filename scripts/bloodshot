@@ -182,6 +182,12 @@ case "$cmd" in
     build_tool review
     exec "$TOOL_BIN" "$cmd" "$@"
     ;;
+  autocut)
+    build_if_needed src/cli/project.blood
+    export BLOODSHOT_PROJECT="$EXAMPLE_BIN"
+    build_tool autocut
+    exec "$TOOL_BIN" "$@"
+    ;;
   flow)
     build_tool flow
     exec "$TOOL_BIN" "$@"
@@ -381,6 +387,7 @@ Films (<example> is a short name, whichever folder of src/examples/ holds it)
   ./scripts/bloodshot verify <example> [--json] [--fail-fast]  Build if needed + run CPU verifier
   ./scripts/bloodshot scout <example> [--beat NAME]  CPU subject framing, motion and review picks (JSON)
   ./scripts/bloodshot daylight <panorama.hdr>        Measure sky fill, solar disk and grey-card exposure (JSON)
+  ./scripts/bloodshot autocut <pauses|montage|story> ...  First cut from footage, music or a storyboard
   ./scripts/bloodshot flow <gauge|strip> [flags]     Read flow PNG plates (JSONL) or movie lines (space-time PNG)
   ./scripts/bloodshot strip <example> [out.png] [--from f34 --to f154]  Labeled contact sheet
   ./scripts/bloodshot beats <example> [dir]       Build if needed + render beat and midpoint 1080p stills

@@ -1,0 +1,89 @@
+/// Unit tests for first-cut planning.
+namespace tools.autocut
+
+priv const P30: Rate = Rate { num: 30, den: 1 }
+
+priv fn word(text: str, start: f64, end: f64) -> Word { Word { text: text.clone(), start, end } }
+priv fn near(a: f64, b: f64) -> bool { std.f64.abs(a - b) < 1e-9 }
+
+test "tools.autocut: rates parse as fractions and refuse nonsense" {
+    assert parse_rate("60")? == Rate { num: 60, den: 1 }
+    assert frame_of(1.0, parse_rate("30000/1001")?) == 30
+    for bad in ["", "0", "30/0", "fast", "9999"] {
+        let caught = try { let _ = parse_rate(bad)?; false } catch { Refused { .. } => true }
+        assert caught
+    }
+}
+
+test "tools.autocut: pauses keep padding beside speech but not at the ends" {
+    let pauses = [Span { start: 0, end: 20 }, Span { start: 50, end: 80 }, Span { start: 95, end: 120 }]
+    assert kept(120, pauses, [], 5, 1) == [Span { start: 15, end: 55 }, Span { start: 75, end: 100 }]
+}
+
+test "tools.autocut: short pauses inside the padding stay" {
+    assert kept(100, [Span { start: 40, end: 48 }], [], 5, 1) == [Span { start: 0, end: 100 }]
+}
+
+test "tools.autocut: fillers go completely and tiny pieces drop" {
+    let words = [word("So,", 0.0, 0.5), word("Um,", 1.0, 1.4), word("yes", 1.5, 2.0)]
+    let cuts = filler_spans(words, ["um"], P30)
+    assert cuts == [Span { start: 30, end: 42 }]
+    assert kept(60, [], cuts, 5, 10) == [Span { start: 0, end: 30 }, Span { start: 42, end: 60 }]
+    assert kept(60, [Span { start: 44, end: 60 }], cuts, 0, 10) == [Span { start: 0, end: 30 }]
+}
+
+test "tools.autocut: a transcript follows the cut" {
+    let words = [word("One", 0.0, 1.0), word("um", 1.0, 2.0), word("two", 2.0, 3.0)]
+    let out = retimed(words, [Span { start: 0, end: 30 }, Span { start: 60, end: 90 }], 30, P30)
+    assert out.len() == 2 && out[1].text == "two"
+    assert near(out[0].start, 1.0) && near(out[1].start, 2.0) && near(out[1].end, 3.0)
+}
+
+test "tools.autocut: montage cuts land on the strongest hit in reach" {
+    let hits = [Hit { frame: 30, strength: 0.5 }, Hit { frame: 45, strength: 0.9 }, Hit { frame: 90, strength: 0.7 }]
+    assert montage_cuts(hits, 150, 25, 60) == [0, 45, 90, 150]
+    assert montage_cuts([], 100, 20, 40) == [0, 40, 80, 100]
+}
+
+test "tools.autocut: montage slots are in range, long enough and never overrun a source (seed)" (seed: u64) {
+    let hits = [Hit { frame: f * (7 + seed), strength: 1.0 / (1 + f % 4).to_f64() } for f in 1..60]
+    let total = 200 + seed * 37
+    let cuts = montage_cuts(hits, total, 20, 50)
+    let sources = [60 + seed, 500, 90]
+    let at: u64 = 0
+    for s in fill(cuts, sources)? {
+        assert s.at == at && s.frames >= 20 && s.frames < 70
+        assert s.first + s.frames <= sources[s.clip]
+        at = at + s.frames
+    }
+    assert at == total
+}
+
+test "tools.autocut: a storyboard refuses unknown keys and two pictures" {
+    let twice = std.json.Value.parse("{\"clip\":\"a.mp4\",\"card\":\"Hi\"}")?
+    let caught = try { let _ = picture(twice, 1)?; "" } catch { Refused { detail } => detail }
+    assert caught.contains("scene 1") && caught.contains("exactly one")
+    let typo = std.json.Value.parse("{\"secnds\":2}")?
+    let named = try { known(typo, ["seconds"], "scene 2")?; "" } catch { Refused { detail } => detail }
+    assert named.contains("secnds")
+}
+
+test "tools.autocut: ducked music overlaps by its fades and ends on the last frame" {
+    let ops = music_ops("src1", 300, [Span { start: 60, end: 150 }], -14.0, 12.0, P30)
+    assert ops.len() == 3
+    assert ops[0].contains("\"track\":21") && ops[0].contains("\"at\":0,\"in\":0,\"duration\":69") && ops[0].contains("\"fade_out\":9")
+    assert ops[1].contains("\"track\":22") && ops[1].contains("\"at\":60,\"in\":60,\"duration\":99") && ops[1].contains("\"gain_db\":-26")
+    assert ops[2].contains("\"at\":150,\"in\":150,\"duration\":150") && ops[2].contains("\"fade_in\":9")
+}
+
+test "tools.autocut: footage shorter than every slot is refused" {
+    let caught = try { let _ = fill([0, 40], [30, 20])?; false } catch { Refused { .. } => true }
+    assert caught
+}
+
+test "tools.autocut: music dips under speech and does not pump in short gaps" {
+    let voices = [Span { start: 30, end: 60 }, Span { start: 65, end: 90 }]
+    assert ducked(200, voices, 15) == [
+        (Span { start: 0, end: 30 }, false), (Span { start: 30, end: 90 }, true), (Span { start: 90, end: 200 }, false),
+    ]
+}

@@ -1,0 +1,207 @@
+/// Edit decisions for a first cut. Pure integer-frame math: no files, processes or media.
+namespace tools.autocut
+
+/// Why a cut could not be planned or built.
+@derive(Eq, Show)
+pub struct Refused { pub detail: str }
+
+/// Builds a refusal from a message.
+pub fn refused(detail: str) -> Refused { Refused { detail: detail.clone() } }
+
+/// Frames per second as a fraction, such as 30000/1001.
+@derive(Copy, Eq, Show)
+pub struct Rate { pub num: u64, pub den: u64 }
+
+/// Half-open frame range `[start, end)`.
+@derive(Copy, Eq, Show)
+pub struct Span { pub start: u64, pub end: u64 }
+
+/// A possible cut point in music, with strength from 0 to 1.
+@derive(Copy, Eq, Show)
+pub struct Hit { pub frame: u64, pub strength: f64 }
+
+/// One montage shot: `clip` indexes the sources and `first` is a source frame.
+@derive(Copy, Eq, Show)
+pub struct Shot { pub clip: u64, pub at: u64, pub first: u64, pub frames: u64 }
+
+/// One spoken word in seconds.
+@derive(std.Json, Eq, Show)
+pub struct Word { pub text: str, pub start: f64, pub end: f64 }
+
+/// The transcript layout that `project captions` reads.
+@derive(std.Json, Eq, Show)
+pub struct Transcript { pub words: Vec<Word> }
+
+/// Parses "60" or "30000/1001".
+pub fn parse_rate(text: str) -> Rate fails { Refused } {
+    let parts = text.split("/")
+    if parts.len() > 2 { fail refused("bad frame rate: $text") }
+    let a = parts[0]
+    let b = if parts.len() == 2 { parts[1] } else { "1" }
+    let num = std.num.parse_u64(a) catch { _ => fail refused("bad frame rate: $text") }
+    let den = std.num.parse_u64(b) catch { _ => fail refused("bad frame rate: $text") }
+    if num == 0 || den == 0 || num / den > 240 { fail refused("bad frame rate: $text") }
+    Rate { num, den }
+}
+
+/// Nearest frame to a time in seconds. Negative times are frame 0.
+pub fn frame_of(seconds: f64, rate: Rate) -> u64 {
+    if !(seconds > 0.0) { return 0 }
+    std.f64.round(seconds * rate.num.to_f64() / rate.den.to_f64()).to_u64()
+}
+
+/// Seconds at the start of a frame.
+pub fn seconds_of(frame: u64, rate: Rate) -> f64 { frame.to_f64() * rate.den.to_f64() / rate.num.to_f64() }
+
+/// Frame spans of every word in `drop`. Matching ignores case and punctuation.
+pub fn filler_spans(words: [Word], drop: [str], rate: Rate) -> Vec<Span> {
+    let out: Vec<Span> = []
+    for w in words {
+        let bare = bare_word(w.text)
+        if !drop.any({ d => bare_word(d) == bare }) { continue }
+        let span = Span { start: frame_of(w.start, rate), end: frame_of(w.end, rate) }
+        if span.end > span.start { out.push(span) }
+    }
+    out
+}
+
+/// Lowercase text without punctuation around it, so "Um," matches "um".
+priv fn bare_word(text: str) -> str {
+    std.text.trim_matches(text.lower(), " .,;:!?\"()[]-…“”")
+}
+
+/// Joins overlapping or touching spans into sorted, separate ones.
+pub fn merged(spans: [Span]) -> Vec<Span> {
+    let sorted = spans.to_vec()
+    std.slice.sort_by(mut sorted, { a, b => a.start.cmp(b.start) })
+    let out: Vec<Span> = []
+    for s in sorted {
+        let n = out.len()
+        if n > 0 && s.start <= out[n - 1].end {
+            out[n - 1].end = std.num.max<u64>(out[n - 1].end, s.end)
+        } else { out.push(s) }
+    }
+    out
+}
+
+/// What to keep of `[0, total)` after removing pauses. Each pause leaves `pad` frames on both
+/// sides that touch speech, so words are not clipped. `cuts` (such as fillers) go completely.
+/// Kept pieces shorter than `min_piece` are dropped as noise.
+pub fn kept(total: u64, pauses: [Span], cuts: [Span], pad: u64, min_piece: u64) -> Vec<Span> {
+    let gone: Vec<Span> = cuts.to_vec()
+    for p in merged(pauses) {
+        let start = if p.start == 0 { 0 } else { p.start + pad }
+        let end = if p.end >= total { total } else if p.end > pad { p.end - pad } else { 0 }
+        if end > start { gone.push(Span { start, end }) }
+    }
+    let out: Vec<Span> = []
+    let at: u64 = 0
+    for g in merged(gone) {
+        let start = std.num.min<u64>(g.start, total)
+        if start > at && start - at >= min_piece { out.push(Span { start: at, end: start }) }
+        at = std.num.max<u64>(at, std.num.min<u64>(g.end, total))
+    }
+    if total > at && total - at >= min_piece { out.push(Span { start: at, end: total }) }
+    out
+}
+
+/// Total frames in a list of spans.
+pub fn length(spans: [Span]) -> u64 {
+    let n: u64 = 0
+    for s in spans { n = n + (s.end - s.start) }
+    n
+}
+
+/// Moves words onto the edited timeline, starting at timeline frame `at`. Words that were cut
+/// disappear, and words cut in part are trimmed.
+pub fn retimed(words: [Word], spans: [Span], at: u64, rate: Rate) -> Vec<Word> {
+    let out: Vec<Word> = []
+    let base = seconds_of(at, rate)
+    for s in spans {
+        let first = seconds_of(s.start, rate)
+        let last = seconds_of(s.end, rate)
+        for w in words {
+            // A word belongs to the piece that holds its middle, so it is never written twice.
+            let middle = (w.start + w.end) / 2.0
+            if middle < first || middle >= last { continue }
+            let start = std.f64.max(w.start, first) - first + base
+            let end = std.f64.min(w.end, last) - first + base
+            out.push(Word { text: w.text.clone(), start, end })
+        }
+        base = base + (last - first)
+    }
+    out
+}
+
+/// Cut frames for a montage, starting at 0 and ending with `total`. Each cut takes the strongest
+/// hit between `min_shot` and `max_shot` frames after the last one, or `max_shot` if none exists.
+pub fn montage_cuts(hits: [Hit], total: u64, min_shot: u64, max_shot: u64) -> Vec<u64> requires min_shot > 0 && max_shot >= min_shot {
+    let out: Vec<u64> = [0]
+    let at: u64 = 0
+    while total - at > max_shot || (total > at + min_shot && has_hit(hits, at + min_shot, total, min_shot)) {
+        let best: Option<Hit> = .None
+        for h in hits {
+            if h.frame < at + min_shot || h.frame > at + max_shot || h.frame + min_shot > total { continue }
+            let better = match best { .Some(b) => h.strength > b.strength, .None => true }
+            if better { best = .Some(h) }
+        }
+        let next = match best { .Some(b) => b.frame, .None => at + max_shot }
+        if next >= total || total - next < min_shot { break }
+        out.push(next)
+        at = next
+    }
+    out.push(total)
+    out
+}
+
+priv fn has_hit(hits: [Hit], first: u64, total: u64, min_shot: u64) -> bool {
+    hits.any({ h => h.frame >= first && h.frame + min_shot <= total })
+}
+
+/// Fills the slots between `cuts` from sources with the given lengths, in turn. A source used more
+/// than once shows a later part each time. Refuses a slot that no source can fill.
+pub fn fill(cuts: [u64], sources: [u64]) -> Vec<Shot> fails { Refused } {
+    if sources.len() == 0 { fail refused("no footage") }
+    let picks: Vec<u64> = []
+    let uses: Vec<u64> = [0 for _ in 0..sources.len()]
+    let turn: u64 = 0
+    for i in 1..cuts.len() {
+        let need = cuts[i] - cuts[i - 1]
+        let tried: u64 = 0
+        while tried < sources.len() && sources[turn % sources.len()] < need { turn = turn + 1; tried = tried + 1 }
+        if tried == sources.len() { fail refused("no source is $need frames long; add longer footage or lower --max-shot") }
+        let pick = turn % sources.len()
+        picks.push(pick)
+        uses[pick] = uses[pick] + 1
+        turn = turn + 1
+    }
+    let seen: Vec<u64> = [0 for _ in 0..sources.len()]
+    let out: Vec<Shot> = []
+    for i in 0..picks.len() {
+        let clip = picks[i]
+        let frames = cuts[i + 1] - cuts[i]
+        // Center each use inside its own share of the source.
+        let spare = sources[clip] - frames
+        let first = spare * (2 * seen[clip] + 1) / (2 * uses[clip])
+        seen[clip] = seen[clip] + 1
+        out.push(Shot { clip, at: cuts[i], first, frames })
+    }
+    out
+}
+
+/// Splits `[0, total)` into quiet and loud stretches for music under a voice. `true` means the
+/// voice speaks there. Gaps shorter than `min_gap` stay quiet, so music does not pump.
+pub fn ducked(total: u64, voices: [Span], min_gap: u64) -> Vec<(Span, bool)> {
+    let wide = [Span { start: v.start, end: v.end + min_gap } for v in voices]
+    let out: Vec<(Span, bool)> = []
+    let at: u64 = 0
+    for w in merged(wide) {
+        let start = std.num.min<u64>(w.start, total)
+        let end = std.num.min<u64>(w.end - min_gap, total)
+        if start > at { out.push((Span { start: at, end: start }, false)) }
+        if end > start { out.push((Span { start, end }, true)) }
+        at = std.num.max<u64>(at, end)
+    }
+    if total > at { out.push((Span { start: at, end: total }, false)) }
+    out
+}

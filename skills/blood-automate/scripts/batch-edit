@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# Turn a folder of videos into finished files: resize, caption, apply a look, level the sound,
+# render and check. Sources are never changed. Finished files are skipped on the next run.
+#   batch-edit IN_DIR OUT_DIR [--size WxH]... [--ops OPS.json] [--rate FPS] [--target LUFS]
+# NAME.srt beside NAME.mp4 becomes captions. Exits 1 if any video failed.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+PROJECT="$ROOT/target/project"
+usage() { sed -n '4,5s/^# *//p' "${BASH_SOURCE[0]}" >&2; exit 2; }
+
+[[ $# -ge 2 && -d "$1" ]] || usage
+IN="$(cd "$1" && pwd)"
+mkdir -p "$2"
+OUT="$(cd "$2" && pwd)"
+[[ "$IN" != "$OUT" ]] || { echo "batch-edit: use a separate output folder" >&2; exit 2; }
+shift 2
+SIZES=() OPS="" RATE="" TARGET=-16
+while [[ $# -gt 0 ]]; do
+  [[ $# -ge 2 ]] || usage
+  case "$1" in
+    --size) SIZES+=("$2") ;;
+    --ops) OPS="$2" ;;
+    --rate) RATE="$2" ;;
+    --target) TARGET="$2" ;;
+    *) usage ;;
+  esac
+  shift 2
+done
+[[ ${#SIZES[@]} -gt 0 ]] || SIZES=(1920x1080)
+[[ -z "$OPS" || -f "$OPS" ]] || { echo "batch-edit: no such file: $OPS" >&2; exit 2; }
+[[ -x "$PROJECT" ]] || "$ROOT/scripts/bloodshot" build src/cli/project.blood >&2
+
+# One video at one size. Runs in its own shell so that a failure stops only this video.
+edit_one() (
+  set -euo pipefail
+  src="$1" size="$2" name="$3" work="$OUT/work/$3"
+  mkdir -p "$work"
+  info="$("$PROJECT" probe "$src")"
+  rate="${RATE:-$(sed -n 's/.*"rate":"\([^"]*\)".*/\1/p' <<<"$info")}"
+  "$PROJECT" init "$src" --rate "$rate" --size "$size" --replace -o "$work/0.json"
+  cut="$work/1.json"
+  "$PROJECT" apply "$work/0.json" --replace -o "$cut" --ops '[{"op":"set","id":"clip1","fields":{"fit":"cover"}}]'
+  if [[ -n "$OPS" ]]; then
+    "$PROJECT" apply "$cut" --replace -o "$work/2.json" --ops "$OPS"
+    cut="$work/2.json"
+  fi
+  if [[ -f "${src%.*}.srt" ]]; then
+    box=()
+    [[ "$size" != 1080x1920 ]] || box=(--rect 90 1240 900 240 --size 64)
+    "$PROJECT" captions "$cut" --input "${src%.*}.srt" --prefix cc --track 40 --clip-to-cut \
+      ${box[@]+"${box[@]}"} --emit-ops | "$PROJECT" apply "$cut" --replace -o "$work/3.json" --ops -
+    cut="$work/3.json"
+  fi
+  if [[ "$info" == *'"audio":true'* ]]; then
+    "$PROJECT" loudness "$cut" --target "$TARGET" --ceiling -1 --emit-ops |
+      "$PROJECT" apply "$cut" --replace -o "$work/4.json" --ops -
+    cut="$work/4.json"
+  fi
+  "$PROJECT" render "$cut" --replace -o "$work/$name.mp4"
+  "$ROOT/scripts/bloodshot" qa --video "$work/$name.mp4" --json >"$work/qa.json"
+  # Move into place last, so a file in OUT_DIR is always complete and has passed.
+  mv "$work/$name.mp4" "$OUT/$name.mp4"
+)
+
+shopt -s nullglob nocaseglob
+failed=0 found=0
+for src in "$IN"/*.mp4 "$IN"/*.mov "$IN"/*.m4v; do
+  found=1
+  tags="$(ffprobe -v error -select_streams v:0 -show_entries stream=color_space,color_transfer,color_primaries -of csv=p=0 "$src" 2>/dev/null || true)"
+  [[ "$tags" != *unknown* ]] || echo "note  $(basename "$src") has missing color tags; its color may shift between exports"
+  for size in "${SIZES[@]}"; do
+    base="$(basename "$src")"
+    name="${base%.*}_$size"
+    if [[ -f "$OUT/$name.mp4" ]]; then echo "skip  $name"; continue; fi
+    mkdir -p "$OUT/work/$name"
+    # Not `if edit_one`: that would switch off `set -e` inside it.
+    set +e
+    edit_one "$src" "$size" "$name" >"$OUT/work/$name/log.txt" 2>&1
+    code=$?
+    set -e
+    if [[ $code -eq 0 ]]; then echo "done  $name"; else echo "FAIL  $name  see $OUT/work/$name/log.txt"; failed=1; fi
+  done
+done
+[[ $found -eq 1 ]] || { echo "batch-edit: no .mp4, .mov or .m4v in $IN" >&2; exit 2; }
+exit $failed
