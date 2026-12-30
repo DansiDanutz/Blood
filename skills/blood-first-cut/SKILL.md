@@ -7,6 +7,8 @@ description: Turn raw footage into a first cut automatically with Blood. Use for
 
 `autocut` writes an ordinary project file. Every cut it makes can be changed afterwards with [blood-video-edit](../blood-video-edit/SKILL.md). It does the sorting. You still do the judging.
 
+Check the [color tags](../blood-video-edit/SKILL.md#check-the-color-tags-first) of the footage first.
+
 ## Remove the pauses from someone talking
 
 ```sh
@@ -19,7 +21,7 @@ It prints how much shorter the video got and in how many pieces. Pass several fi
 |---|---|
 | Rushed, breathless | `--pad-ms 200`, or `--min-pause-ms 800` |
 | Still slow | `--min-pause-ms 350` |
-| Words clipped | `--silence-dbfs -50`, `--pad-ms 180` |
+| Words clipped, or soft endings missing | `--silence-dbfs -50`, `--pad-ms 200`. Start here for a quiet speaker. |
 | Nothing was cut | The room is noisy. Try `--silence-dbfs -32`. |
 
 With a transcript, `[{"text","start","end"}]` under `"words"` in seconds, it also removes filler words and moves the transcript onto the new timeline:

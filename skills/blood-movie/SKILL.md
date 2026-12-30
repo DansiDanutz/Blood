@@ -22,7 +22,7 @@ Give each shot one job. Open with the strongest picture or question. Time the sp
 
 Turn that list into a movie you can already watch, with grey cards where shots are missing, using the storyboard in [blood-first-cut](../blood-first-cut/SKILL.md#build-from-a-storyboard).
 
-On a Mac, a scratch voice gets the timing right before anyone records: `say -o line1.wav --data-format=LEI16@48000 "Your line here"`. Replace it with a real voice for the finished film.
+Record a rough voice on a phone before anything is polished. It gets the timing right, and a better take can replace it later. Ask before using a computer voice.
 
 ## 3. Draw the generated shots
 

@@ -38,6 +38,21 @@ Work in `target/edit/`, which Git ignores. Media paths in a project are relative
 4. **Look** at stills on both sides of every cut you changed. Open the pictures.
 5. **Render** a short range, watch it, then render everything.
 
+## Check the color tags first
+
+```sh
+ffprobe -v error -select_streams v:0 -show_entries stream=color_space,color_transfer,color_primaries -of default=nw=1 target/edit/a.mp4
+```
+
+If any line says `unknown`, renders can differ in color, because each render engine guesses in its own way. In one Mac test, the same green measured 172 in one export and 149 in another. Find out where the clip came from: the camera, app or screen recorder that made it. Most HD video is BT.709, but phone HDR, log footage and old SD video are not. Do not guess. When you know it is BT.709, tag a **copy** and edit that:
+
+```sh
+ffmpeg -v error -i target/edit/a.mp4 -c:v libx264 -crf 14 -preset medium -c:a copy \
+  -vf setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv target/edit/a_tagged.mp4
+```
+
+This labels the picture; it does not convert it. It encodes again at high quality, so keep the original.
+
 ## Rules of the timeline
 
 - Times are project frames. `end` is exclusive. The command line also takes `1.5s`, `f90` and `@marker`.

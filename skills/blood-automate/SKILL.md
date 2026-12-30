@@ -25,6 +25,8 @@ Originals are never changed. One bad file does not stop the rest: it prints `FAI
 
 The vertical size is cropped around the center. Look at each one, and fix the framing by hand where the subject leaves the frame.
 
+A `note` line names a video with missing color tags. Its color can shift between exports. [Tag a copy](../blood-video-edit/SKILL.md#check-the-color-tags-first) and run it again.
+
 ## Your look, on every video
 
 Save any list of edits as a file. The video is always `clip1`:

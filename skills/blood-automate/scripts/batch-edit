@@ -67,6 +67,8 @@ shopt -s nullglob nocaseglob
 failed=0 found=0
 for src in "$IN"/*.mp4 "$IN"/*.mov "$IN"/*.m4v; do
   found=1
+  tags="$(ffprobe -v error -select_streams v:0 -show_entries stream=color_space,color_transfer,color_primaries -of csv=p=0 "$src" 2>/dev/null || true)"
+  [[ "$tags" != *unknown* ]] || echo "note  $(basename "$src") has missing color tags; its color may shift between exports"
   for size in "${SIZES[@]}"; do
     base="$(basename "$src")"
     name="${base%.*}_$size"
