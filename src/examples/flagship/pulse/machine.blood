@@ -201,10 +201,10 @@ priv fn pose(p: Piston, t: f32) -> (f32, f32) {
     let delay = reach / (WAVE_SPEED + 5.0 * heart)
     let fade = 1.0 / (1.0 + 0.035 * reach)
     let wave = push_at(t, delay) * fade
-    let light = light_at(t, delay, 0.36) * fade
+    let light = light_at(t, delay, if t < shot_s(FLIGHT_BEAT) { 0.62 } else { 0.36 }) * fade
     // In the close shot the struck piston leads, so its neighbors never hide the drop.
-    let tall = if t < shot_s(WIDE_BEAT) { 0.55 + 0.65 * std.f32.exp(-p.r * p.r / 0.8) }
-        else if t < shot_s(FLIGHT_BEAT) { 0.75 }
+    let tall = if t < shot_s(WIDE_BEAT) { 0.34 + 0.86 * std.f32.exp(-p.r * p.r / 0.8) }
+        else if t < shot_s(FLIGHT_BEAT) { 0.55 }
         else { 1.0 }
     let h = still + tall * wave
     let glow = light
@@ -212,7 +212,7 @@ priv fn pose(p: Piston, t: f32) -> (f32, f32) {
     let flight = blend(t, shot_s(FLIGHT_BEAT) - 0.01, shot_s(FLIGHT_BEAT)) * (1.0 - blend(t, shot_s(CRANE_BEAT) - 0.01, shot_s(CRANE_BEAT)))
     if flight > 0.0 {
         let off = std.f32.abs(p.x - trench_x(p.z))
-        let wall = blend(off, 2.1, 5.2)
+        let wall = blend(off, 2.5, 5.8)
         h = still + wall * (1.1 + 2.1 * p.seed) + (0.35 + 0.15 * wall) * wave - 0.25 * (1.0 - wall)
         // A steady ember between beats keeps the ribs from blinking as they pass.
         glow = (0.30 + 0.45 * light) * (0.55 + 0.65 * p.seed)
