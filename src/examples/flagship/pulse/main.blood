@@ -12,6 +12,7 @@ pub struct Machine {
     priv core: bloodshot.MeshId
     priv ball: bloodshot.MeshId
     priv button: bloodshot.MeshId
+    priv dark: bloodshot.MeshId
     priv needle: bloodshot.MeshId
     priv panel: bloodshot.MeshId
     priv still: bloodshot.DisplayLine
@@ -102,7 +103,7 @@ priv fn expose(m: Machine, mut s: bloodshot.Scene3D, t: f32, shutter: f32) {
     let close = t + shutter
     let macro_shot = shot < shot_s(WIDE_BEAT)
     s.begin_shutter(camera(shot, t), camera(shot, close), bloodshot.Trace3D {
-        spp: 64u32, bounces: 6u32, denoise_passes: 3u32, coverage_filter: 0.6, firefly_limit: 8.0
+        spp: 64u32, bounces: 4u32, denoise_passes: 3u32, coverage_filter: 0.6, firefly_limit: 8.0
         environment: v(0.006, 0.007, 0.010), exposure: 1.0
         fog: bloodshot.Fog {
             density: if macro_shot { 0.020 } else if shot >= shot_s(CRANE_BEAT) { 0.004 } else { 0.014 }, start_m: 6.0, height_falloff: 0.10
@@ -133,7 +134,11 @@ priv fn expose(m: Machine, mut s: bloodshot.Scene3D, t: f32, shutter: f32) {
     }
 
     let body = steel()
+    let cam = camera(shot, t)
     for p in m.field {
+        // Leave out what stands well behind the lens; it only costs memory.
+        if (p.x - cam.eye.x) * (cam.target.x - cam.eye.x) + (p.z - cam.eye.z) * (cam.target.z - cam.eye.z) < 0.0
+            && cam.eye.distance(v(p.x, cam.eye.y, p.z)) > 7.0 && cam.eye.y < 8.0 { continue }
         let (h, glow) = pose(p, t)
         let (h1, _) = pose(p, close)
         let turn = (p.seed - 0.5) * 0.035
@@ -141,7 +146,13 @@ priv fn expose(m: Machine, mut s: bloodshot.Scene3D, t: f32, shutter: f32) {
         let shut = bloodshot.Transform3D.at(v(p.x, h1, p.z)).yaw(turn)
         let lit = bloodshot.Material3D { albedo: v(0.02, 0.014, 0.014), roughness: 0.5, emission: heat(glow) }
         let button = bloodshot.Material3D { emission: heat(glow * glow).mul(0.85), ..steel() }
-        if std.f32.abs(h1 - h) > 0.0004 {
+        // An unlit core sits in full shadow and an unlit button is plain steel, so both fold into one mesh.
+        let moves = std.f32.abs(h1 - h) > 0.0004
+        if glow < 0.004 {
+            if moves { s.moving_instance(m.dark, open, shut, body) } else { s.instance(m.dark, open, body) }
+            continue
+        }
+        if moves {
             s.moving_instance(m.steel, open, shut, body)
             s.moving_instance(m.core, open, shut, lit)
             s.moving_instance(m.button, open, shut, button)
@@ -230,11 +241,13 @@ priv fn build_scene(path: str) -> bloodshot.Scene<Machine> needs { std.sys.Fs, b
     seq.seek(g.beat_ns(BEATS))
 
     let bank = bloodshot.Geometry3D {}
+    let dark = steel_mesh()
+    dark.push_mesh(button_mesh(), bloodshot.Transform3D {})
     let small = bloodshot.DisplayFace { slot: MONO, size_pt: 15.0, tracking_em: 0.10 }
     let machine = Machine {
         field: pistons(), crown: beads()
         steel: bank.add(steel_mesh()), core: bank.add(core_mesh())
-        ball: bank.add(bloodshot.Mesh3D.icosphere(1.0, 4u32)), button: bank.add(button_mesh()), needle: bank.add(needle_mesh())
+        ball: bank.add(bloodshot.Mesh3D.icosphere(1.0, 4u32)), button: bank.add(button_mesh()), dark: bank.add(move dark), needle: bank.add(needle_mesh())
         panel: bank.add(bloodshot.Mesh3D.panel())
         still: bloodshot.DisplayLine.shape("NOTHING IN THIS", small)?
         alive: bloodshot.DisplayLine.shape("MACHINE IS ALIVE", small)?
