@@ -13,7 +13,7 @@ priv const FLIGHT_BEAT: u64 = 11
 priv const CRANE_BEAT: u64 = 17
 priv const REST_BEAT: u64 = 25
 /// Columns per second the wave travels away from the center.
-priv const WAVE_SPEED: f32 = 10.5
+priv const WAVE_SPEED: f32 = 8.0
 priv const ECHO_S: f32 = 0.26
 
 @derive(Copy)
@@ -54,13 +54,14 @@ priv fn clock() -> bloodshot.BeatGrid { bloodshot.BeatGrid.new(BPM) }
 /// A quick rise and a soft fall. Reads as light, peaks near 1.
 priv fn swell(age: f32, fall: f32) -> f32 {
     if age <= 0.0 { return 0.0 }
-    1.18 * (1.0 - std.f32.exp(-age / 0.045)) * std.f32.exp(-age / fall)
+    1.45 * (1.0 - std.f32.exp(-age / 0.09)) * std.f32.exp(-age / fall)
 }
 
-/// A damped push: up hard, a shallow dip, then still.
+/// One hump: up fast, down slowly, no bounce. A bounce would flash the lit ribs several times per beat.
 priv fn push(age: f32) -> f32 {
     if age <= 0.0 { return 0.0 }
-    1.45 * std.f32.exp(-age / 0.30) * std.f32.sin(std.f32.TAU * age / 0.86)
+    let x = age / 0.20
+    x * std.f32.exp(1.0 - x)
 }
 
 /// Light left by every stroke that has reached a point `delay` seconds from the center.
@@ -69,7 +70,7 @@ priv fn light_at(t: f32, delay: f32, fall: f32) -> f32 {
     for s in STROKES {
         let age = t - s.at_s - delay
         if age > 0.0 && age < 2.4 {
-            sum += s.power * (swell(age, fall) + 0.30 * swell(age - ECHO_S, fall))
+            sum += s.power * swell(age, fall)
         }
     }
     sum
@@ -81,7 +82,7 @@ priv fn push_at(t: f32, delay: f32) -> f32 {
     for s in STROKES {
         let age = t - s.at_s - delay
         if age > 0.0 && age < 2.4 {
-            sum += s.power * (push(age) + 0.32 * push(age - ECHO_S))
+            sum += s.power * push(age)
         }
     }
     sum

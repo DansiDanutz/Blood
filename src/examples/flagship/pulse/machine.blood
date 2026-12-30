@@ -131,15 +131,26 @@ priv fn steel_mesh() -> bloodshot.Mesh3D {
     let m = bloodshot.Mesh3D {}
     // The extrusion runs along +Z. Turn it so its front face is the top of the cap at Y = 0.
     m.push_mesh(cap, bloodshot.Transform3D.at(v(0.0, -0.26, 0.0)).pitch(-std.f32.PI * 0.5))
-    // Thin steel ribs stand around the lit core, so its light escapes in bands.
+    m
+}
+
+/// Spacing of the ribs around the lit core.
+priv const RIB: f32 = 0.18
+
+/// Thin steel ribs around the lit core, so its light escapes in bands, and the stem below.
+priv fn column_mesh() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
     for i in 0..18 {
-        let y = -0.42 - 0.18 * i.to_f32()
+        let y = -0.42 - RIB * i.to_f32()
         m.push_mesh(bloodshot.Mesh3D.cylinder(0.45, 0.055, 24, true), bloodshot.Transform3D.at(v(0.0, y, 0.0)))
     }
-    // The stem below the lit core.
     m.push_mesh(bloodshot.Mesh3D.cylinder(0.43, STEM, 24, true), bloodshot.Transform3D.at(v(0.0, -3.55 - 0.5 * STEM, 0.0)))
     m
 }
+
+/// Column height under a cap at `h`: the next rib step up. The ribs then hold still while the cap
+/// uncovers them one at a time. Ribs that slid with the cap would strobe.
+priv fn column_y(h: f32) -> f32 { RIB * std.f32.ceil(h / RIB) }
 
 /// The button seated in the cap's bore. It lights when the wave passes.
 priv fn button_mesh() -> bloodshot.Mesh3D {
@@ -153,7 +164,7 @@ priv fn button_mesh() -> bloodshot.Mesh3D {
 /// The lit core behind the ribs. It also shines up through the gap around the button.
 priv fn core_mesh() -> bloodshot.Mesh3D {
     let m = bloodshot.Mesh3D {}
-    m.push_mesh(bloodshot.Mesh3D.cylinder(0.345, 3.30, 24, true), bloodshot.Transform3D.at(v(0.0, -1.87, 0.0)))
+    m.push_mesh(bloodshot.Mesh3D.cylinder(0.345, 3.26, 24, true), bloodshot.Transform3D.at(v(0.0, -1.89, 0.0)))
     m
 }
 
@@ -191,16 +202,20 @@ priv fn pose(p: Piston, t: f32) -> (f32, f32) {
     let fade = 1.0 / (1.0 + 0.035 * reach)
     let wave = push_at(t, delay) * fade
     let light = light_at(t, delay, 0.36) * fade
-    let tall: f32 = if t >= shot_s(WIDE_BEAT) && t < shot_s(FLIGHT_BEAT) { 2.3 } else { 1.2 }
+    // In the close shot the struck piston leads, so its neighbors never hide the drop.
+    let tall = if t < shot_s(WIDE_BEAT) { 0.55 + 0.65 * std.f32.exp(-p.r * p.r / 0.8) }
+        else if t < shot_s(FLIGHT_BEAT) { 0.75 }
+        else { 1.0 }
     let h = still + tall * wave
     let glow = light
 
     let flight = blend(t, shot_s(FLIGHT_BEAT) - 0.01, shot_s(FLIGHT_BEAT)) * (1.0 - blend(t, shot_s(CRANE_BEAT) - 0.01, shot_s(CRANE_BEAT)))
     if flight > 0.0 {
         let off = std.f32.abs(p.x - trench_x(p.z))
-        let wall = blend(off, 1.0, 3.8)
-        h = still + wall * (1.1 + 2.1 * p.seed) + (0.35 + 0.65 * wall) * 0.8 * wave - 0.25 * (1.0 - wall)
-        glow = light * (0.45 + 0.75 * p.seed)
+        let wall = blend(off, 2.1, 5.2)
+        h = still + wall * (1.1 + 2.1 * p.seed) + (0.35 + 0.15 * wall) * wave - 0.25 * (1.0 - wall)
+        // A steady ember between beats keeps the ribs from blinking as they pass.
+        glow = (0.30 + 0.45 * light) * (0.55 + 0.65 * p.seed)
     }
     if heart > 0.0 {
         let beat = light_at(t, 0.0, 0.30)
@@ -208,8 +223,8 @@ priv fn pose(p: Piston, t: f32) -> (f32, f32) {
         let inside = 1.0 - blend(p.q, edge - 0.05, edge + 0.05)
         let rim = std.f32.exp(-(p.q - 0.93) * (p.q - 0.93) / 0.012)
         let dome = std.f32.sqrt(std.f32.max(0.0, 1.0 - 0.8 * p.q * p.q))
-        let hh = inside * (1.2 + 2.2 * dome + 0.9 * wave) + (1.0 - inside) * (still + 0.40 * wave - 0.35)
-        let hg = inside * (0.30 + 0.85 * light + 0.35 * rim) + (1.0 - inside) * 0.05 * light
+        let hh = inside * (1.2 + 2.2 * dome + 0.5 * wave) + (1.0 - inside) * (still + 0.40 * wave - 0.35)
+        let hg = inside * (0.42 + 0.58 * light + 0.30 * rim) + (1.0 - inside) * 0.05 * light
         h += (hh - h) * heart
         glow += (hg - glow) * heart
     }
