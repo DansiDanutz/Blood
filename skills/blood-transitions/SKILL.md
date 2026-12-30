@@ -25,7 +25,14 @@ For a push, add `"kind":"push","direction":"left"`. Sound crossfades with the pi
 
 ## Fades
 
-Set `"fade_in":20` or `"fade_out":30`, in frames, on any clip. The picture fades to whatever is underneath, which is black at the bottom. The sound fades too.
+`fade_in` and `fade_out` change **only the sound**. The picture needs opacity keys. This fades both up from black:
+
+```sh
+./target/project apply target/edit/cut.json -o target/edit/fade.json --ops '[
+  {"op":"set","id":"clip1","fields":{"fade_in":30,"transform":{"opacity":[{"at":0,"value":0},{"at":30,"value":1}]}}}]'
+```
+
+The picture fades from whatever is underneath, which is black at the bottom. Key times count from the start of the clip, so a fade out ends on the clip's `duration`.
 
 ## Effects
 

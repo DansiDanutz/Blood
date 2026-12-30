@@ -16,7 +16,7 @@ Needs the editor from [blood-video-edit](../blood-video-edit/SKILL.md).
     "gain_db":-14,"fade_in":12,"fade_out":60}}]'
 ```
 
-`gain_db` is one fixed value per clip. `-6` is about half the level. Fades are in frames.
+`gain_db` is one fixed value per clip. `-6` is about half the level. Fades are in frames and change only the sound, never the picture.
 
 ## Lower music under speech
 

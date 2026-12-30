@@ -36,6 +36,8 @@ sed 's/copper_relay/my_opening/g; s/copper-relay/my-opening/g; s/Copper Relay/My
 ./scripts/bloodshot render my_opening target/edit/opening.mp4
 ```
 
+A film run with `--audio-out` writes only the WAV. Render the picture with its own command.
+
 Reach `CLEAN`, then change the words, colors and timing in your copy. The [first-film lesson](../bloodshot/references/first-film.md) explains this film line by line, and `./scripts/bloodshot catalog "<what you need>"` finds ready parts. For [acting](../bloodshot/references/acting.md), [cameras](../bloodshot/references/camera.md), [lighting](../bloodshot/references/lighting.md) and [sound design](../bloodshot/references/sound.md), read the filmmaking guides.
 
 3D shots want a Mac with Apple Silicon. Preview at `BLOODSHOT_SPP=8` and a small `--size` before spending time on a full render.

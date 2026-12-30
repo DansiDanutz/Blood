@@ -13,19 +13,22 @@ priv fn media_index(mut media: Vec<str>, path: str) -> u64 {
 /// Ops for one block of text, sized to fit `area` as x, y, width and height.
 priv fn text_ops(id: str, text: str, size: u64, area: [u64], at: u64, frames: u64, shadow: bool) -> Vec<str>
     needs { std.sys.Process, std.sys.Env } fails { Refused } {
+    if frames < 3 { fail refused("$id is too short to read") }
     let source = "{\"type\":\"text\",\"text\":${std.json.encode(text)},\"size\":$size,\"weight\":\"bold\"}"
     let least = std.num.max<u64>(size / 3, 12)
     let v = project(["fit-text",
         "{\"source\":$source,\"box\":[${area[0]},${area[1]},${area[2]},${area[3]}],\"min_size\":$least,\"max_lines\":3}"])?
     let .Some(fitted) = v.get_view("source") else { fail refused("fit-text returned no source") }
     let .Some(rect) = v.get_view("rect") else { fail refused("fit-text returned no rect") }
-    let fade = std.num.min<u64>(8, frames / 3)
+    let fade = std.num.clamp<u64>(frames / 3, 1, 8)
+    // Clip fades change only sound, so the picture needs opacity keys.
+    let keys = "[{\"at\":0,\"value\":0},{\"at\":$fade,\"value\":1},{\"at\":${frames - fade},\"value\":1},{\"at\":$frames,\"value\":0}]"
     let effects = if shadow {
         ",\"effects\":[{\"type\":\"drop_shadow\",\"radius\":8,\"dx\":0,\"dy\":2,\"spread\":1,\"tint\":[0,0,0,0.8]}]"
     } else { "" }
     [
         "{\"op\":\"generate\",\"id\":\"$id\",\"source\":${fitted.encode()}}",
-        clip_op(id, id, TITLE_TRACK, at, 0, frames, ",\"rect\":${rect.encode()},\"fade_in\":$fade,\"fade_out\":$fade$effects"),
+        clip_op(id, id, TITLE_TRACK, at, 0, frames, ",\"rect\":${rect.encode()},\"transform\":{\"opacity\":$keys}$effects"),
     ]
 }
 

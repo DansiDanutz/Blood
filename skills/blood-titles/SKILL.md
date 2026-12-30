@@ -14,12 +14,14 @@ Needs the editor from [blood-video-edit](../blood-video-edit/SKILL.md). Titles a
   {"op":"generate","id":"t","source":{"type":"text","text":"Signal","size":140,"weight":"bold",
     "animator":{"ty":28,"opacity":0,"selector":{"shape":"ramp_up","end":0.45,
       "offset":[{"at":0,"value":-0.45},{"at":24,"value":1}]}}}},
-  {"op":"add","clip":{"id":"title1","src":"t","track":4,"at":30,"in":0,"duration":120,"fade_out":12}}]'
+  {"op":"add","clip":{"id":"title1","src":"t","track":4,"at":30,"in":0,"duration":120,"transform":{"opacity":[{"at":108,"value":1},{"at":120,"value":0}]}}}]'
 ./target/project still target/edit/title.json --at f48 -o target/edit/title_mid.png
 ./target/project still target/edit/title.json --at f80 -o target/edit/title_rest.png
 ```
 
 `animator` says how a letter looks before it arrives. The moving `offset` sweeps letters into place. Set `"basis":"words"` in `selector` to move whole words.
+
+Fade a title with `transform.opacity` keys, as above. `fade_in` and `fade_out` change only sound, so a title that uses them pops on.
 
 ## Check that it fits
 
@@ -41,9 +43,9 @@ Build it as its own project, then place it wherever you need it. The canvas and 
 ./target/project apply target/edit/blank.json -o target/edit/lower_third.json --ops '[
   {"op":"generate","id":"bar","source":{"type":"solid","color":"#C8102E","radius":8}},
   {"op":"generate","id":"name","source":{"type":"text","text":"Name","size":48,"weight":"bold","align":"left"}},
-  {"op":"add","clip":{"id":"bar","src":"bar","track":0,"at":0,"in":0,"duration":120,"rect":[80,560,420,90],"fade_out":10,
-    "transform":{"tx":[{"at":0,"value":-520,"ease":"bezier","bezier":[0.16,1,0.3,1]},{"at":24,"value":0}]}}},
-  {"op":"add","clip":{"id":"name","src":"name","track":1,"at":8,"in":0,"duration":112,"rect":[104,560,380,90],"fade_in":10,"fade_out":10}}]'
+  {"op":"add","clip":{"id":"bar","src":"bar","track":0,"at":0,"in":0,"duration":120,"rect":[80,560,420,90],
+    "transform":{"opacity":[{"at":110,"value":1},{"at":120,"value":0}],"tx":[{"at":0,"value":-520,"ease":"bezier","bezier":[0.16,1,0.3,1]},{"at":24,"value":0}]}}},
+  {"op":"add","clip":{"id":"name","src":"name","track":1,"at":8,"in":0,"duration":112,"rect":[104,560,380,90],"transform":{"opacity":[{"at":0,"value":0},{"at":10,"value":1},{"at":102,"value":1},{"at":112,"value":0}]}}}]'
 ./target/project place target/edit/cut.json --input target/edit/lower_third.json --prefix intro --at 24 --emit-ops \
   | ./target/project apply target/edit/cut.json -o target/edit/placed.json --ops -
 ```

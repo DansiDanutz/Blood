@@ -55,7 +55,7 @@ Keep a finished episode as a template, and patch only what differs:
 ./target/project init target/edit/a.mp4 --rate 60 --size 1280x720 -o target/edit/template0.json
 ./target/project apply target/edit/template0.json -o target/edit/template.json --ops '[
   {"op":"generate","id":"headline","source":{"type":"text","text":"Title","size":90,"weight":"bold"}},
-  {"op":"add","clip":{"id":"headline","src":"headline","track":4,"at":0,"in":0,"duration":120,"fade_out":12}}]'
+  {"op":"add","clip":{"id":"headline","src":"headline","track":4,"at":0,"in":0,"duration":120,"transform":{"opacity":[{"at":108,"value":1},{"at":120,"value":0}]}}}]'
 ./target/project apply target/edit/template.json -o target/edit/ep12.json --ops '[
   {"op":"patch","media":"headline","props":{"text":"Episode 12"}}]'
 ./target/project measure target/edit/ep12.json
