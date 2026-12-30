@@ -40,6 +40,27 @@ A film run with `--audio-out` writes only the WAV. Render the picture with its o
 
 Reach `CLEAN`, then change the words, colors and timing in your copy. The [first-film lesson](../bloodshot/references/first-film.md) explains this film line by line, and `./scripts/bloodshot catalog "<what you need>"` finds ready parts. For [acting](../bloodshot/references/acting.md), [cameras](../bloodshot/references/camera.md), [lighting](../bloodshot/references/lighting.md) and [sound design](../bloodshot/references/sound.md), read the filmmaking guides.
 
+### Look before a long render
+
+```sh
+BLOODSHOT_SPP=5 ./target/my_opening --size 960x540 --scale 1 --stills target/edit/sheet --at f0,f30,f60,f90,f120 --json
+```
+
+Take a still from every shot and look at them side by side. In one film this caught an overhead camera that had turned the subject upside down.
+
+- Write `f90` for a frame. A bare `90` means milliseconds.
+- Keep `--size 960x540 --scale 1` for small previews of a 2D film. A smaller size crops the layout instead of shrinking it.
+- Make frame 0 a finished picture. It often becomes the thumbnail.
+
+### Lessons from films made here
+
+- **One table of beats.** Put the hits in their own file and let camera, picture and score all read it. Nothing needs syncing later.
+- **Music endings.** Use `Score.bounce` for a finished track. `Score.bounce_raw` skips `tail_fade`, so the sound stops hard unless you fade it yourself and then master once.
+- **Read both results.** In `verify --json`, look at `audio_qa.passed` as well as `clean`. The picture can pass while the sound fails.
+- **Dark liquid.** Clear or red liquid looks black in a black set. Put something bright behind it, and try an `ior` nearer 1.16.
+- **Glow.** Flat glowing surfaces look like plastic. Light seen through ribs or gaps looks like a machine. Keep green and blue emission low, or red turns salmon.
+- **Small spaced letters.** If captions drawn with `Stage.type_line` space unevenly on Linux, shape them with `DisplayLine.shape`.
+
 3D shots want a Mac with Apple Silicon. Preview at `BLOODSHOT_SPP=8` and a small `--size` before spending time on a full render.
 
 ## 4. Assemble a rough cut
