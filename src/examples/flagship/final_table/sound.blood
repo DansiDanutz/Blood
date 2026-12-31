@@ -1,0 +1,112 @@
+/// Final Table's score: D minor strings and drums that build to the all-in, stop dead for the
+/// river, and turn to D major on the winning hand. Every cue sits on the 120 BPM grid of the cut.
+namespace bloodshot.final_table
+
+priv fn hz(midi: i32) -> f64 { audio.midi_to_hz(midi.to_f32()).to_f64() }
+
+/// A string chord from `a` to `b` seconds over a low root.
+priv fn chord(mut e: bloodshot.Ensemble, a: f64, b: f64, root: i32, notes: [i32; 3], level: f32) {
+    let crest = a + (b - a) * 0.4
+    let tail = b + 0.5
+    e.bow(bloodshot.Swell { start_s: a, crest_s: crest, end_s: tail, hz: hz(root), level_db: level })
+    for i in 0..3 {
+        let pan = (i.to_f32() - 1.0) * 0.5
+        e.bow(bloodshot.Swell { start_s: a, crest_s: crest, end_s: tail, hz: hz(notes[i]), level_db: level - 5.0, pan })
+    }
+}
+
+priv fn pulse(mut score: audio.Score, from: u64, to: u64, notes: [i32; 4], vel: f32) {
+    // Eighth notes, four to a beat pair, accented on the beat.
+    for k in (from * 2)..(to * 2) {
+        let accent: f32 = if k % 4 == 0 { 1.0 } else if k % 2 == 0 { 0.8 } else { 0.6 }
+        score.string_pluck(audio.PluckSpec {
+            at_ns: bloodshot.ms(250 * k), midi: notes[k % 4].to_f32(), vel: vel * accent
+            pan: if k % 2 == 0 { -0.3 } else { 0.3 }
+        })
+    }
+}
+
+/// The whole mix, mastered once.
+priv fn soundtrack(dur_ns: u64) -> audio.Buffer {
+    let before = bloodshot.Ensemble.new(dur_ns)
+    chord(mut before, 0.0, 4.0, 38, [50, 57, 65], -11.0)
+    chord(mut before, 4.0, 8.0, 34, [50, 58, 65], -13.0)
+    chord(mut before, 8.0, 12.0, 31, [50, 58, 67], -14.0)
+    chord(mut before, 12.0, 16.0, 33, [49, 57, 64], -16.0)
+    chord(mut before, 16.0, 20.0, 38, [57, 62, 65], -15.0)
+    chord(mut before, 20.0, 24.0, 34, [58, 62, 65], -14.0)
+    chord(mut before, 24.0, 30.0, 31, [58, 62, 67], -13.0)
+    chord(mut before, 30.0, 34.0, 34, [58, 65, 70], -12.0)
+    chord(mut before, 34.0, 38.0, 33, [57, 64, 69], -11.0)
+    chord(mut before, 38.0, 41.6, 33, [61, 64, 73], -9.0)
+    before.brass(bloodshot.Swell { start_s: 37.6, crest_s: 39.4, end_s: 41.8, hz: hz(33), level_db: -11.0 }, 0.0, 0.5)
+    // Heartbeats: sparse, then on every beat, then doubled for the all-in.
+    for b in 8..76 {
+        let on = if b < 24 { b % 4 == 0 } else if b < 48 { b % 2 == 0 } else { true }
+        if on {
+            before.drum(b.to_f64() * 0.5, 48.0, 0.5, if b < 48 { -15.0 } else { -12.0 })
+        }
+    }
+    for k in 0..28 { before.drum(38.0 + k.to_f64() * 0.125, 62.0, 0.18, -17.0 + k.to_f32() * 0.25) }
+    // The river: one low string and a voice, gone before the silence.
+    before.bow(bloodshot.Swell { start_s: 42.0, crest_s: 43.4, end_s: 46.2, hz: hz(38), level_db: -9.0 })
+    before.sing(bloodshot.Swell { start_s: 42.4, crest_s: 44.0, end_s: 46.0, hz: hz(69), level_db: -14.0, slide_st: -1.0 }, .O, .U)
+    let mix = before.hall(1.9, -11.0)
+
+    let after = bloodshot.Ensemble.new(dur_ns)
+    after.drum(48.0, 41.0, 1.4, -6.0)
+    after.drum(49.0, 48.0, 0.6, -11.0)
+    after.drum(49.5, 48.0, 0.6, -10.0)
+    after.drum(50.0, 41.0, 1.8, -5.0)
+    after.bow(bloodshot.Swell { start_s: 48.1, crest_s: 49.8, end_s: 50.3, hz: hz(45), level_db: -15.0 })
+    after.brass(bloodshot.Swell { start_s: 49.7, crest_s: 50.4, end_s: 53.6, hz: hz(38), level_db: -10.0 }, 0.0, 0.3)
+    after.bronze(bloodshot.Swell { start_s: 49.98, crest_s: 50.02, end_s: 54.0, hz: hz(50), level_db: -18.0 })
+    chord(mut after, 49.9, 54.0, 38, [62, 66, 69], -11.0)
+    chord(mut after, 54.0, 58.0, 31, [62, 67, 71], -12.0)
+    chord(mut after, 58.0, 61.0, 33, [61, 64, 69], -16.0)
+    chord(mut after, 61.0, 63.0, 38, [62, 66, 69], -16.0)
+    after.sing(bloodshot.Swell { start_s: 50.0, crest_s: 51.4, end_s: 54.2, hz: hz(69), level_db: -15.0, pan: -0.2 }, .O, .A)
+    after.sing(bloodshot.Swell { start_s: 54.0, crest_s: 55.4, end_s: 58.4, hz: hz(71), level_db: -16.0, pan: 0.2 }, .A, .O)
+    for b in 102..116 { if b % 2 == 0 { after.drum(b.to_f64() * 0.5, 48.0, 0.6, -13.0) } }
+    mix.mix_buffer(after.hall(2.1, -11.0).to_buffer(), 0, 0.0)
+
+    let score = audio.Score.new(audio.Groove.straight(120.0), audio.Key.d_minor(), dur_ns)
+    pulse(mut score, 8, 24, [50, 57, 62, 57], 0.34)
+    pulse(mut score, 24, 32, [49, 57, 61, 57], 0.42)
+    pulse(mut score, 32, 40, [50, 57, 65, 57], 0.50)
+    pulse(mut score, 40, 48, [50, 58, 65, 58], 0.54)
+    pulse(mut score, 48, 60, [55, 58, 67, 62], 0.60)
+    pulse(mut score, 60, 68, [58, 62, 70, 65], 0.66)
+    pulse(mut score, 68, 76, [57, 61, 69, 64], 0.72)
+    pulse(mut score, 100, 108, [62, 66, 74, 69], 0.66)
+    pulse(mut score, 108, 116, [59, 62, 71, 67], 0.60)
+    pulse(mut score, 116, 122, [57, 61, 69, 64], 0.40)
+    pulse(mut score, 122, 124, [62, 66, 69, 74], 0.40)
+    mix.mix_buffer(score.bounce_raw(audio.KitBank.empty()), 0, -7.0)
+    effects(mut mix)
+    mix.master_clean(-16.0, -2.0)
+}
+
+/// Card and cut sounds, each on the frame that causes it.
+priv fn effects(mut mix: audio.sfx.Track) {
+    for b in [8u64, 16, 32, 40, 60, 68, 104] { mix.add_cinema_impact(b.to_f64() * 0.5, 0.9, -13.0) }
+    for b in [24u64, 25, 26] {
+        mix.page_flip(beat(b), (b.to_f32() - 25.0) * 0.5, 0.34)
+        mix.add_cinema_impact(b.to_f64() * 0.5, 1.5, -14.0)
+    }
+    mix.whoosh(beat(27), 420.0, 500.0, 3200.0, -0.4, 0.4, .Tactile)
+    mix.add_anticipation_riser(24.0, 0.36, -18.0)
+    mix.page_flip(beat(48), 0.0, 0.42)
+    mix.add_cinema_impact(24.0, 0.8, -8.0)
+    mix.whoosh(beat(51), 420.0, 500.0, 3200.0, 0.3, -0.3, .Tactile)
+    for k in 0..24 {
+        mix.page_flip(beat(76) + tick(k), if k % 2 == 0 { -0.5 } else { 0.5 }, 0.26 + 0.006 * k.to_f64())
+    }
+    mix.add_cinema_impact(41.0, 0.6, -5.0)
+    mix.add_cinema_impact(48.0, 0.55, -3.0)
+    for k in [0u64, 1, 4, 5] { mix.page_flip(beat(98) + tick(k), -0.3, 0.32) }
+    mix.add_harmonic_tick(49.7, 880.0, -0.3, -15.0)
+    mix.add_harmonic_tick(49.95, 1174.7, -0.1, -13.0)
+    mix.add_cinema_impact(50.0, 0.6, -4.0)
+    mix.add_harmonic_tick(61.0, 587.3, 0.0, -16.0)
+}

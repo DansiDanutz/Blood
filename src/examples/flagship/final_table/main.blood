@@ -1,0 +1,491 @@
+/// Final Table. One poker hand told in twelve shots: deal, flop, turn, all in, river, showdown.
+/// Stage coordinates: 540 x 960 points, vertical. The footage, stills and fonts are supplied under
+/// `target/final_table_media/`: `reel.mp4` (the twelve shots back to back, 24 fps, in `SHOTS` order),
+/// `still01.png` .. `still24.png`, `back.png`, two Playfair Display SC weights and DejaVu Sans.
+namespace bloodshot.final_table
+
+priv const DIR: str = "target/final_table_media"
+priv const W: f32 = 540.0
+priv const H: f32 = 960.0
+priv const FPS: u64 = 24
+priv const FILM_S: u64 = 64
+priv const STILLS: u64 = 24
+priv const BACK_SLOT: u32 = 25u32
+priv const BOLD: u8 = 16u8
+priv const BLACK: u8 = 17u8
+priv const SUITS: u8 = 18u8
+
+priv const NIGHT: ui.Color = ui.Color.srgb(6u8, 8u8, 7u8, 1.0)
+priv const GOLD: ui.Color = ui.Color.srgb(232u8, 190u8, 110u8, 1.0)
+priv const PAPER: ui.Color = ui.Color.srgb(247u8, 240u8, 222u8, 1.0)
+priv const CARD: ui.Color = ui.Color.srgb(233u8, 222u8, 197u8, 1.0)
+priv const EDGE: ui.Color = ui.Color.srgb(150u8, 112u8, 52u8, 1.0)
+/// The pile's frames are dark: eight pale ones a second would strobe.
+priv const FRAME: ui.Color = ui.Color.srgb(58u8, 45u8, 26u8, 1.0)
+priv const SPADE: ui.Color = ui.Color.srgb(18u8, 18u8, 22u8, 1.0)
+priv const HEART: ui.Color = ui.Color.srgb(168u8, 24u8, 30u8, 1.0)
+
+/// One shot: film time in half seconds (one beat at 120 BPM), its first
+/// reel frame and frame count, and its words with the beat (from the cut) they start on.
+priv struct Shot {
+    from: u64
+    to: u64
+    reel: u64
+    len: u64
+    a: str
+    b: str
+    say: u64
+}
+
+priv const SHOTS: [Shot; 12] = [
+    Shot { from: 0, to: 8, reel: 0, len: 121, a: "Every night,", b: "someone bets it all.", say: 1 },
+    Shot { from: 8, to: 16, reel: 121, len: 97, a: "Two cards.", b: "Nobody sees them.", say: 1 },
+    Shot { from: 16, to: 24, reel: 218, len: 97, a: "You walk in", b: "anyway.", say: 1 },
+    Shot { from: 24, to: 32, reel: 315, len: 97, a: "Every detail", b: "matters.", say: 4 },
+    Shot { from: 32, to: 40, reel: 412, len: 97, a: "You start", b: "to build.", say: 1 },
+    Shot { from: 40, to: 48, reel: 509, len: 97, a: "The pot", b: "grows.", say: 1 },
+    Shot { from: 48, to: 60, reel: 606, len: 169, a: "Someone asks", b: "for everything.", say: 5 },
+    Shot { from: 60, to: 68, reel: 775, len: 97, a: "The table is bigger", b: "than you thought.", say: 1 },
+    Shot { from: 68, to: 76, reel: 872, len: 97, a: "Everyone", b: "is watching.", say: 1 },
+    Shot { from: 84, to: 94, reel: 969, len: 121, a: "The river", b: "decides.", say: 2 },
+    Shot { from: 104, to: 116, reel: 1090, len: 145, a: "And the whole city", b: "lights up.", say: 3 },
+    Shot { from: 116, to: 128, reel: 1235, len: 145, a: "One chair", b: "is still empty.", say: 1 },
+]
+
+/// A playing card: rank, suit glyph and the still framed in its court window.
+priv struct Card {
+    rank: str
+    suit: str
+    red: bool
+    art: u32
+}
+
+priv const ACE: Card = Card { rank: "A", suit: "♠", red: false, art: 15u32 }
+priv const KING: Card = Card { rank: "K", suit: "♠", red: false, art: 13u32 }
+priv const QUEEN: Card = Card { rank: "Q", suit: "♠", red: false, art: 19u32 }
+priv const JACK: Card = Card { rank: "J", suit: "♠", red: false, art: 17u32 }
+priv const TEN: Card = Card { rank: "10", suit: "♠", red: false, art: 7u32 }
+priv const THREE: Card = Card { rank: "3", suit: "♦", red: true, art: 11u32 }
+priv const EIGHT: Card = Card { rank: "8", suit: "♥", red: true, art: 23u32 }
+
+priv fn beat(n: u64) -> u64 { bloodshot.BeatGrid.new(120.0).beat_ns(n) }
+
+/// Film time of `n` sixteenths of a two-second bar (one eighth of a second each).
+priv fn tick(n: u64) -> u64 { bloodshot.ms(125 * n) }
+
+priv fn lerp(a: f32, b: f32, u: f32) -> f32 { a + (b - a) * u }
+
+priv fn arrive(t: u64, at: u64, dur: u64) -> f32 {
+    bloodshot.ease_at(bloodshot.Ease.snap(), bloodshot.ramp(t, at, dur))
+}
+
+/// A thrown card: fast off the hand, braking on the felt.
+priv fn toss(t: u64, at: u64, dur: u64) -> f32 {
+    bloodshot.ease_at(.CubicOut, bloodshot.ramp(t, at, dur))
+}
+
+priv fn whip(t: u64, at: u64, dur: u64) -> f32 {
+    bloodshot.ease_at(bloodshot.Ease.whip(), bloodshot.ramp(t, at, dur))
+}
+
+/// Where a card sits: centre, width, turn, and how far it has flipped (0 back, 1 face).
+@derive(Copy)
+priv struct Pose {
+    x: f32
+    y: f32
+    w: f32 = 180.0
+    turn: f32 = 0.0
+    scale: f32 = 1.0
+    flip: f32 = 1.0
+    alpha: f32 = 1.0
+}
+
+pub struct Table {
+    priv reel: bloodshot.VideoPlate
+    priv bold: bloodshot.FaceTable
+    priv black: bloodshot.FaceTable
+    /// Advance of one suit glyph, in em.
+    priv suit_em: f32
+}
+
+priv fn shadow(mut stage: bloodshot.Stage, radius: f32, drop: f32, alpha: f32) {
+    stage.layer_effect(bloodshot.gpu.LayerEffect.drop_shadow(bloodshot.gpu.DropShadow {
+        radius_px: radius, dy_px: drop, tint: ui.Color.from_rgb(0u32, alpha)
+    }))
+}
+
+/// One shot full frame, landing on its cut with a short punch-in.
+priv fn footage(r: Table, mut stage: bloodshot.Stage, shot: Shot, sample: bloodshot.Sample, alpha: f32) {
+    let first = shot.from * FPS / 2
+    let local = std.num.min(std.u64.saturating_sub(sample.frame, first), shot.len - 1)
+    let at = bloodshot.ms((shot.reel + local) * 1000 / FPS + 20)
+    let t = sample.t_ns
+    let k = lerp(1.09, 1.012, arrive(t, beat(shot.from), bloodshot.ms(900)))
+    let rect = ui.Rect.new((W - W * k) * 0.5, (H - H * k) * 0.5, W * k, H * k)
+    stage.video_clipped(r.reel, at, rect, ui.Rect.new(0.0, 0.0, W, H), alpha, false)
+}
+
+/// A centred line whose words rise in one after another, drawn into the open type layer.
+priv fn words(r: Table, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, key: str, line: str, y: f32, size: f32, t: u64, at: u64, out: f32) {
+    let gap = r.black.advance(" ", size)
+    let x = (W - r.black.advance(line, size)) * 0.5
+    let i: u64 = 0
+    for word in line.split(" ") {
+        let u = arrive(t, at + tick(i), bloodshot.ms(520))
+        let a = bloodshot.ramp(t, at + tick(i), bloodshot.ms(220)) * out
+        if a > 0.01 {
+            r.black.draw_text(mut v, mut stage, "$key$i", word, bloodshot.TextSpec {
+                x, y: y + 22.0 * (1.0 - u), size_pt: size, ink: PAPER.scale_alpha(a), loose: 1.0
+            })
+        }
+        x += r.black.advance(word, size) + gap
+        i += 1
+    }
+}
+
+priv fn caption(r: Table, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, shot: Shot, t: u64) {
+    // Words keep to the dark part of each picture.
+    let y: f32 = match shot.from {
+        116 => 240.0
+        104 => 176.0
+        24 => 744.0
+        _ => 660.0
+    }
+    let at = beat(shot.from + shot.say)
+    let end = if shot.from == 116 { beat(121) } else { beat(shot.to) }
+    let out = 1.0 - bloodshot.ramp(t, end - bloodshot.ms(260), bloodshot.ms(200))
+    if t < at { return }
+    stage.layer_begin(v, bloodshot.gpu.LayerTransform {})
+    shadow(mut stage, 26.0, 2.0, 0.95)
+    words(r, mut stage, mut v, "a", shot.a, y, 38.0, t, at, out)
+    words(r, mut stage, mut v, "b", shot.b, y + 46.0, 38.0, t, at + tick(3), out)
+    stage.layer_end(v)
+}
+
+/// The name of the round at the top of the frame, between two rules that draw outward.
+priv fn street(r: Table, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, name: str, t: u64, from: u64, to: u64) {
+    if t < from || t >= to { return }
+    let u = arrive(t, from, bloodshot.ms(700))
+    let a = bloodshot.ramp(t, from, bloodshot.ms(180)) * (1.0 - bloodshot.ramp(t, to - bloodshot.ms(260), bloodshot.ms(200)))
+    let size: f32 = 25.0
+    let gap: f32 = 0.16
+    let n = (name.len() - 1).to_f32()
+    let w = r.bold.advance(name, size) + n * gap * size
+    let x = (W - w) * 0.5
+    stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: a })
+    shadow(mut stage, 20.0, 1.0, 0.95)
+    r.bold.type_line(mut v, mut stage, "street", name, bloodshot.StyledTextSpec {
+        x, y: 112.0, style: bloodshot.TypeStyle.new(size, BOLD, GOLD).tracking(gap)
+    })
+    let rule = 52.0 * u
+    let _ = bloodshot.draw_panel(mut v, "ruleL", ui.Rect.new(x - 16.0 - rule, 129.0, rule, 1.5), bloodshot.PanelSpec { fill: GOLD })
+    let _ = bloodshot.draw_panel(mut v, "ruleR", ui.Rect.new(x + w + 16.0, 129.0, rule, 1.5), bloodshot.PanelSpec { fill: GOLD })
+    stage.layer_end(v)
+}
+
+priv fn corner(r: Table, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, key: str, c: Card, x: f32, y: f32, w: f32) {
+    let ink = if c.red { HEART } else { SPADE }
+    let mid = x + w * 0.115
+    let size = w * 0.165
+    r.black.draw_text(mut v, mut stage, "${key}r", c.rank, bloodshot.TextSpec {
+        x: mid - r.black.advance(c.rank, size) * 0.5, y: y + w * 0.035, size_pt: size, ink
+    })
+    let pip = w * 0.19
+    bloodshot.draw_text(mut v, mut stage, "${key}s", c.suit, bloodshot.TextSpec {
+        x: mid - r.suit_em * pip * 0.5, y: y + w * 0.225, size_pt: pip, face: SUITS, ink
+    })
+}
+
+priv fn draw_card(r: Table, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, key: str, c: Card, p: Pose) {
+    if p.alpha <= 0.01 { return }
+    let h = p.w * 1.42
+    let x = (W - p.w) * 0.5
+    let y = (H - h) * 0.5
+    let lean = std.f32.cos(p.flip * std.f32.PI).abs()
+    let xform = bloodshot.gpu.LayerTransform {
+        tx: p.x - W * 0.5, ty: p.y - H * 0.5
+        sx: p.scale * std.num.max(lean, 0.02), sy: p.scale
+        rotate_deg: p.turn, anchor_x: W * 0.5, anchor_y: H * 0.5, opacity: p.alpha
+    }
+    let rect = ui.Rect.new(x, y, p.w, h)
+    stage.bleed_begin(v)
+    stage.layer_begin(v, xform)
+    let _ = bloodshot.draw_panel(mut v, "${key}body", rect, bloodshot.PanelSpec { radius: p.w * 0.06, fill: CARD, border: EDGE, border_w: 1.0, shadow_alpha: 0.8 })
+    if p.flip < 0.5 {
+        let m = p.w * 0.055
+        stage.image(BACK_SLOT, ui.Rect.new(x + m, y + m, p.w - 2.0 * m, h - 2.0 * m), 1.0)
+        stage.layer_end(v)
+        stage.bleed_end(v)
+        return
+    }
+    let art = ui.Rect.new(x + p.w * 0.22, y + p.w * 0.09, p.w * 0.56, h - p.w * 0.18)
+    let rim = ui.Rect.new(art.x - 2.0, art.y - 2.0, art.w + 4.0, art.h + 4.0)
+    let _ = bloodshot.draw_panel(mut v, "${key}rim", rim, bloodshot.PanelSpec { fill: EDGE })
+    let full = art.h * 9.0 / 16.0
+    stage.image_clipped(c.art, ui.Rect.new(art.x - (full - art.w) * 0.5, art.y, full, art.h), art, 1.0, false)
+    corner(r, mut stage, mut v, key, c, x, y, p.w)
+    stage.layer_end(v)
+    // The far corner is the near one turned half way round.
+    stage.layer_begin(v, bloodshot.gpu.LayerTransform { rotate_deg: p.turn + 180.0, ..xform })
+    corner(r, mut stage, mut v, "${key}far", c, x, y, p.w)
+    stage.layer_end(v)
+    stage.bleed_end(v)
+}
+
+/// A card thrown in from below: lands on `at`, leaves upward at `off`.
+priv fn thrown(t: u64, at: u64, off: u64, home: Pose, spin: f32) -> Pose {
+    let u = toss(t, at, bloodshot.ms(460))
+    let e = bloodshot.ramp(t, off, bloodshot.ms(300))
+    Pose {
+        y: lerp(1240.0, home.y, u) - 1100.0 * e * e
+        turn: home.turn + spin * (1.0 - u) - spin * 0.4 * e * e
+        scale: lerp(1.35, 1.0, u)
+        alpha: if t < at || e >= 1.0 { 0.0 } else { 1.0 }
+        ..home
+    }
+}
+
+/// All in: every still of the film dealt onto one pile, eight to the second.
+priv fn pile(r: Table, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, t: u64) {
+    let from = beat(76)
+    let w: f32 = 348.0
+    let h = w * 16.0 / 9.0
+    let zoom = lerp(1.0, 1.08, bloodshot.ramp(t, from, beat(84) - from))
+    let dealt = std.num.min((t - from) / tick(1) + 1, STILLS)
+    let low = std.u64.saturating_sub(dealt, 9)
+    for k in low..dealt {
+        let at = from + tick(k)
+        let u = toss(t, at, bloodshot.ms(420))
+        let side: f32 = if k % 2 == 0 { -1.0 } else { 1.0 }
+        stage.bleed_begin(v)
+        let lean = ((k * 37) % 17).to_f32() - 8.0
+        let dx = ((k * 23) % 13).to_f32() * 5.0 - 30.0
+        let dy = ((k * 29) % 11).to_f32() * 6.0 - 40.0
+        stage.layer_begin(v, bloodshot.gpu.LayerTransform {
+            tx: dx + side * 620.0 * (1.0 - u), ty: dy + 260.0 * (1.0 - u)
+            sx: zoom * lerp(1.2, 1.0, u), sy: zoom * lerp(1.2, 1.0, u)
+            rotate_deg: lean + side * 34.0 * (1.0 - u), anchor_x: W * 0.5, anchor_y: H * 0.5
+        })
+        let x = (W - w) * 0.5
+        let y = (H - h) * 0.5
+        let frame = ui.Rect.new(x - 9.0, y - 9.0, w + 18.0, h + 18.0)
+        let _ = bloodshot.draw_panel(mut v, "still$k", frame, bloodshot.PanelSpec { radius: 16.0, fill: FRAME, border: EDGE, border_w: 1.0, shadow_alpha: 0.8 })
+        let _ = bloodshot.draw_panel(mut v, "bed$k", ui.Rect.new(x, y, w, h), bloodshot.PanelSpec { fill: NIGHT })
+        stage.image((k + 1).to_u32(), ui.Rect.new(x, y, w, h), 0.7)
+        stage.layer_end(v)
+        stage.bleed_end(v)
+    }
+    veil(mut stage, mut v, 0.8 * bloodshot.ramp(t, beat(82) - tick(1), tick(1)))
+    headline(r, mut stage, mut v, "ALL IN", 88.0, 480.0, t, beat(82))
+}
+
+/// Darkens everything drawn so far.
+priv fn veil(mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, alpha: f32) {
+    if alpha <= 0.0 { return }
+    stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: alpha })
+    let _ = bloodshot.draw_panel(mut v, "veil", ui.Rect.new(0.0, 0.0, W, H), bloodshot.PanelSpec { fill: NIGHT })
+    stage.layer_end(v)
+}
+
+/// A slammed title: arrives oversized and settles on its beat.
+priv fn headline(r: Table, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, text: str, size: f32, y: f32, t: u64, at: u64) {
+    if t < at { return }
+    let u = arrive(t, at, bloodshot.ms(420))
+    let k = lerp(1.14, 1.0, u)
+    stage.layer_begin(v, bloodshot.gpu.LayerTransform {
+        sx: k, sy: k, anchor_x: W * 0.5, anchor_y: y, opacity: bloodshot.ramp(t, at - bloodshot.ms(1), bloodshot.ms(1))
+    })
+    shadow(mut stage, 60.0, 4.0, 1.0)
+    shadow(mut stage, 14.0, 3.0, 0.9)
+    r.black.draw_text(mut v, mut stage, "head", text, bloodshot.TextSpec {
+        x: (W - r.black.advance(text, size)) * 0.5, y: y - size * 0.66, size_pt: size, ink: GOLD
+    })
+    stage.layer_end(v)
+}
+
+/// A card's place in the winning fan, `i` from 0 (left) to 4.
+priv fn slot(i: u64) -> Pose {
+    let k = i.to_f32() - 2.0
+    Pose { x: W * 0.5 + k * 66.0, y: 430.0 + k * k * 9.0, w: 178.0, turn: k * 8.0 }
+}
+
+priv fn showdown(r: Table, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, t: u64) {
+    // The felt from the deal, far back in the dark.
+    let near = lerp(1.16, 1.04, bloodshot.ramp(t, beat(96), beat(8)))
+    stage.image_clipped(1u32, ui.Rect.new(W * (1.0 - near) * 0.5, H * (1.0 - near) * 0.5, W * near, H * near), ui.Rect.new(0.0, 0.0, W, H), 0.34, false)
+    let hands: [Card; 5] = [ACE, KING, QUEEN, JACK, TEN]
+    // Each card comes from its own side, so no part of the frame is crossed twice.
+    let doors: [Pose; 4] = [
+        Pose { x: -260.0, y: 760.0, turn: -70.0 }, Pose { x: -260.0, y: 200.0, turn: -50.0 }
+        Pose { x: 200.0, y: -260.0, turn: 40.0 }, Pose { x: 420.0, y: -260.0, turn: 60.0 }
+    ]
+    let lift = 1.0 + 0.05 * bloodshot.ramp(t, beat(100), beat(4))
+    for i in 0..4 {
+        let home = slot(i)
+        let at = beat(98) + tick(if i < 2 { i } else { i + 2 })
+        let from = doors[i]
+        let u = toss(t, at, bloodshot.ms(460))
+        let flip = if i < 2 { whip(t, beat(99) + tick(2 * i), bloodshot.ms(420)) } else { 1.0 }
+        draw_card(r, mut stage, mut v, "h$i", hands[i], Pose {
+            x: lerp(from.x, home.x, u), y: lerp(from.y, home.y, u), turn: lerp(from.turn, home.turn, u)
+            scale: lift, flip, alpha: if t < at { 0.0 } else { 1.0 }, ..home
+        })
+    }
+    // The river card lands alone, then takes the last place.
+    let home = slot(4)
+    let land = arrive(t, beat(96), bloodshot.ms(360))
+    let move_in = whip(t, beat(98), bloodshot.ms(420))
+    draw_card(r, mut stage, mut v, "river", hands[4], Pose {
+        x: lerp(W * 0.5, home.x, move_in), y: lerp(H * 0.5, home.y, move_in)
+        turn: lerp(lerp(-16.0, -3.0, land), home.turn, move_in)
+        scale: lerp(lerp(2.6, 1.6, land), lift, move_in), ..home
+    })
+    headline(r, mut stage, mut v, "ROYAL FLUSH", 62.0, 690.0, t, beat(100))
+}
+
+priv fn ending(r: Table, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, t: u64) {
+    let at = beat(122)
+    if t < at { return }
+    let out = 1.0 - bloodshot.ramp(t, beat(127), bloodshot.ms(420))
+    stage.layer_begin(v, bloodshot.gpu.LayerTransform {})
+    shadow(mut stage, 26.0, 2.0, 0.95)
+    words(r, mut stage, mut v, "end", "Take your seat.", 236.0, 50.0, t, at, out)
+    let u = arrive(t, at + tick(4), bloodshot.ms(900))
+    let ink = GOLD.scale_alpha(out * bloodshot.ramp(t, at + tick(4), bloodshot.ms(300)))
+    let _ = bloodshot.draw_panel(mut v, "endrule", ui.Rect.new(W * 0.5 - 90.0 * u, 312.0, 180.0 * u, 2.0), bloodshot.PanelSpec { fill: ink })
+    stage.layer_end(v)
+}
+
+impl bloodshot.Painter for Table {
+    fn draw(r: Table, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        let t = sample.t_ns
+        let root_st = v.style(ui.Style { bg: .Some(NIGHT) })
+        v.stack("root", ui.Box { style: root_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            stage.set_cinema_grade(bloodshot.gpu.CinemaGrade {
+                bloom_threshold: 0.88, bloom_radius_px: 30.0, bloom_intensity: 0.14, halation_intensity: 0.05
+                vignette: 0.24, grain: 0.014
+            })
+            for shot in SHOTS {
+                if t < beat(shot.from) || t >= beat(shot.to) { continue }
+                // Cards over the footage push it back into the dark.
+                let shade = if shot.from == 24 || shot.from == 48 {
+                    0.62 * (1.0 - bloodshot.ramp(t, beat(shot.from + 3), bloodshot.ms(500)))
+                } else if shot.from == 84 {
+                    whip(t, beat(92), beat(2))
+                } else if shot.from == 40 {
+                    // The chips glitter faster than is safe to watch (WCAG 2.3.1): sink them before the turn.
+                    0.7 * bloodshot.ramp(t, beat(45), beat(2))
+                } else if shot.from == 116 {
+                    bloodshot.ramp(t, beat(127), bloodshot.ms(460))
+                } else { 0.0 }
+                footage(r, mut stage, shot, sample, 1.0 - shade)
+                caption(r, mut stage, mut v, shot, t)
+            }
+            street(r, mut stage, mut v, "THE DEAL", t, beat(8), beat(16))
+            street(r, mut stage, mut v, "THE FLOP", t, beat(24), beat(32))
+            street(r, mut stage, mut v, "THE TURN", t, beat(48), beat(60))
+            street(r, mut stage, mut v, "THE RIVER", t, beat(84), beat(94))
+            street(r, mut stage, mut v, "SHOWDOWN", t, beat(96), beat(104))
+            if t >= beat(24) && t < beat(29) {
+                let flop: [Card; 3] = [QUEEN, JACK, THREE]
+                for i in 0..3 {
+                    let k = i.to_f32() - 1.0
+                    let home = Pose { x: W * 0.5 + k * 164.0, y: 440.0, w: 156.0, turn: k * 3.0 }
+                    draw_card(r, mut stage, mut v, "flop$i", flop[i], thrown(t, beat(24 + i), beat(27) + tick(i) / 2, home, 50.0))
+                }
+            }
+            if t >= beat(48) && t < beat(53) {
+                let home = Pose { x: W * 0.5, y: 440.0, w: 270.0, turn: -4.0 }
+                draw_card(r, mut stage, mut v, "turn", EIGHT, thrown(t, beat(48), beat(51), home, -60.0))
+            }
+            if t >= beat(76) && t < beat(84) { pile(r, mut stage, mut v, t) }
+            if t >= beat(96) && t < beat(104) { showdown(r, mut stage, mut v, t) }
+            ending(r, mut stage, mut v, t)
+        }
+    }
+}
+
+priv fn face(slot: u8, file: str) -> bloodshot.FaceTable needs { bloodshot.TextHost } fails { bloodshot.Error } {
+    let path = "$DIR/$file"
+    let _ = bloodshot.register_font_file(path, slot)
+    let .Some(table) = bloodshot.FaceTable.measure(slot) else {
+        fail bloodshot.err(bloodshot.ErrorKind.Io, "Final Table needs the font $path")
+    }
+    table
+}
+
+priv fn build_scene(path: str, reel: bloodshot.VideoPlate) -> bloodshot.Scene<Table> needs { std.sys.Fs, bloodshot.TextHost } fails { bloodshot.Error } {
+    let seq = bloodshot.Seq.new()
+    let cuts: Vec<u64> = []
+    for shot in SHOTS {
+        seq.seek(beat(shot.from))
+        let _ = seq.beat(shot.a)
+        if shot.from > 0 { cuts.push(beat(shot.from)) }
+    }
+    cuts.push(beat(76))
+    cuts.push(beat(94))
+    cuts.push(beat(96))
+    cuts.sort()
+    seq.seek(beat(2 * FILM_S))
+    let images: Vec<bloodshot.ImageSpec> = []
+    for i in 1..(STILLS + 1) {
+        let two = if i < 10 { "0$i" } else { "$i" }
+        images.push(bloodshot.ImageSpec { slot: i.to_u32(), path: "$DIR/still$two.png" })
+    }
+    images.push(bloodshot.ImageSpec { slot: BACK_SLOT, path: "$DIR/back.png" })
+    let bold = face(BOLD, "PlayfairDisplaySC-Bold.ttf")?
+    let black = face(BLACK, "PlayfairDisplaySC-Black.ttf")?
+    let _ = bloodshot.register_font_file("$DIR/DejaVuSans.ttf", SUITS)
+    bloodshot.write_wav_i16(path, soundtrack(beat(2 * FILM_S)))?
+    bloodshot.Scene<Table> {
+        title: "Final Table", duration_ns: beat(2 * FILM_S), tl: seq.compile_timeline()?
+        spec: bloodshot.CanvasSpec {
+            width_px: bloodshot.EvenPx(1080u32), height_px: bloodshot.EvenPx(1920u32), fps: bloodshot.Fps(24u32)
+            shutter_samples: bloodshot.SubSamples(16u8), ..bloodshot.CanvasSpec.hd1080p60()
+        }
+        rig: Table { reel, bold, black, suit_em: bloodshot.exact_advance("♠", 100.0, SUITS) / 100.0 }
+        auto_glide: true, audio: [bloodshot.AudioClip.single(path)]
+        fonts: [
+            bloodshot.FontSpec { slot: BOLD, spec: "$DIR/PlayfairDisplaySC-Bold.ttf" }
+            bloodshot.FontSpec { slot: BLACK, spec: "$DIR/PlayfairDisplaySC-Black.ttf" }
+            bloodshot.FontSpec { slot: SUITS, spec: "$DIR/DejaVuSans.ttf" }
+        ]
+        images, cuts
+        whips: [
+            bloodshot.Span.new(beat(24), beat(29)), bloodshot.Span.new(beat(48), beat(53))
+            bloodshot.Span.new(beat(76), beat(84)), bloodshot.Span.new(beat(96), beat(102))
+        ]
+        holds: [bloodshot.Span.new(beat(93), beat(96))]
+    }
+}
+
+/// Run Final Table with explicit film CLI arguments, writing its score to a temp file.
+pub fn run(args: Vec<str>) -> u8 needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock,
+    ui.WindowHost, bloodshot.Host, bloodshot.TextHost
+} {
+    let params = try { bloodshot.FilmParams.parse(args)? } catch { u => return cli.report(u) }
+    try {
+        params.apply_cli_overrides()?
+        match params.finish()? {
+            .Some(opts) => {
+                let tmp_dir = std.sys.temp_dir()
+                let (pid, nonce) = std.sys.Fs.temp_seed("final-table")
+                let wav = std.path.join_in(std.path.host_flavor(), tmp_dir, "bloodshot-final-table-${pid}-${nonce}.wav")
+                defer { std.sys.Fs.remove(wav) ?? () }
+                let reel = bloodshot.VideoSource.open("$DIR/reel.mp4")?
+                defer reel.close()
+                bloodshot.run_scene_cli(build_scene(wav, reel.plate())?, opts)
+            }
+            .None => 0u8
+        }
+    } catch {
+        e => { std.sys.Stdio.eprintln("Final Table: ${e.detail}"); 1u8 }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        run(std.os.args())
+    }
+}
